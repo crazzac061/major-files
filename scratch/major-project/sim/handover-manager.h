@@ -17,6 +17,14 @@
 //   * every event is logged with serving/target CELL and gNB index;
 //   * PrintSummary() states clearly whether handovers were requested / started / completed.
 //
+// !! 5G-LENA in this tree does NOT support handover (contrib/nr/doc/source/nr-module.rst,
+// !! "the simulator in the current version does not support Handover"). Calling
+// !! LteEnbRrc::SendHandoverRequest on an NR gNB segfaults in UeManager::PrepareHandover
+// !! (it casts the NR BandwidthPartGnb to the LTE ComponentCarrierEnb -> nullptr).
+// !! Therefore the default is DETECT-ONLY: the A3 rule runs and logs CANDIDATE events, but no
+// !! RRC handover is requested. SetRrcHandover(true) re-enables the request (it will crash
+// !! unless the LTE/NR RRC is patched).
+//
 // 5G-LENA ASSUMPTIONS TO VERIFY (grep in contrib/nr):
 //   (NrHelper::HandoverRequest does NOT exist in ns-3.40 + this 5G-LENA; we call
 //    LteEnbRrc::SendHandoverRequest(rnti, targetCellId) on the source gNB RRC instead.)
@@ -130,6 +138,17 @@ class HandoverManager
         Simulator::Schedule(m_period, &HandoverManager::Check, this);
     }
 
+    /// true: really call LteEnbRrc::SendHandoverRequest (crashes on unpatched 5G-LENA).
+    void SetRrcHandover(bool on)
+    {
+        m_rrcHo = on;
+    }
+
+    uint32_t NumCandidates() const
+    {
+        return m_nCand;
+    }
+
     /// Print RRC state of every UE (call a little after attach, e.g. at t = 0.5 s).
     void PrintRrcStates(const std::string& tag)
     {
@@ -145,7 +164,7 @@ class HandoverManager
 
     void PrintSummary() const
     {
-        std::cout << "[HO] requested=" << m_nReq << " started=" << m_nStart << " ok=" << m_nOk
+        std::cout << "[HO] A3 candidates (detect-only)=" << m_nCand << " requested=" << m_nReq << " started=" << m_nStart << " ok=" << m_nOk
                   << " error=" << m_nErr << "\n";
         if (m_nReq > 0 && m_nStart == 0)
         {
@@ -155,7 +174,7 @@ class HandoverManager
                    "gNBs in this 5G-LENA version, and the UE RRC states printed by "
                    "PrintRrcStates().\n";
         }
-        if (m_nReq == 0)
+        if (m_nReq == 0 && m_nCand == 0)
         {
             std::cout
                 << "[HO] No handover was requested: UEs never met the A3-style condition. Use "
@@ -355,7 +374,15 @@ class HandoverManager
             {
                 m_candCount[u] = (m_cand[u] == best) ? m_candCount[u] + 1 : 1;
                 m_cand[u] = best;
-                if (m_candCount[u] >= m_tttSteps)
+                if (m_candCount[u] >= m_tttSteps && !m_rrcHo)
+                {
+                    // detect-only: log the A3 event, apply the dwell time, do not touch the RRC
+                    ++m_nCand;
+                    m_candCount[u] = 0;
+                    m_lastHoEnd[u] = now;
+                    Record(u, "CANDIDATE", static_cast<int>(rrc->GetCellId()), PrimaryCellOfGnb(best));
+                }
+                else if (m_candCount[u] >= m_tttSteps)
                 {
                     ++m_nReq;
                     m_inHo[u] = true;
@@ -440,6 +467,8 @@ class HandoverManager
     double m_dwell{1.0};
     double m_plExp{3.5};
     bool m_scripted{false};
+    bool m_rrcHo{false};
+    uint32_t m_nCand{0};
     uint32_t m_nReq{0}, m_nStart{0}, m_nOk{0}, m_nErr{0};
 };
 

@@ -5,7 +5,8 @@
 //   1a  handover      -> handover-manager.h   (direct RRC traces + scripted A3-style trigger)
 //   1b  KPI hooks     -> slice-kpi-collector.h (100 ms windows, per slice / gNB / UE)
 //   1c  traffic phases-> traffic-phases.h      (4-phase 50 s episode, Table 5.3)
-//   1d  WPF scheduler -> nr-mac-scheduler-wpf.* + slice-control.h (weights at run time)
+//   1d  WPF scheduler -> nr-mac-scheduler-wpf.* + slice-control.h (weights at run time,
+//                        shared symbol budget --shareBudget => zero-sum trade-off, decision D1)
 //
 // Episode timeline:  [0, appStart)  attach + warm-up
 //                    [appStart, appStart+episodeLen)  the 50 s RL episode (500 steps of 100 ms)
@@ -13,6 +14,7 @@
 #include "handover-manager.h"
 #include "nr-mac-scheduler-wpf.h"
 #include "slice-control.h"
+#include "slice-gym-env.h"
 #include "slice-kpi-collector.h"
 #include "traffic-phases.h"
 
@@ -33,9 +35,7 @@
 #include <memory>
 #include <vector>
 
-#ifdef SLICING_PRB_TRACE
 #include "ns3/sfnsf.h"
-#endif
 
 using namespace ns3;
 using namespace slicing;
@@ -49,13 +49,16 @@ NS_LOG_COMPONENT_DEFINE("SlicingSimulation");
 // Band 1 - eMBB : 3.5 GHz, 100 MHz, mu=1 ( 30 kHz SCS)   peak ~2.5 Gbps / gNB
 // Band 2 - mMTC : 700 MHz,  10 MHz, mu=0 ( 15 kHz SCS)   peak ~50 Mbps  / gNB
 // Backhaul 100 Gb/s (not a bottleneck); X2 10 Gbps / 0.5 ms.
+//
+// SHARED BUDGET (decision D1): each gNB DU may schedule at most `shareBudget` BWPs' worth of DL
+// symbols per slot in total. The agent's slice weights split that budget, so giving one slice
+// more symbols takes them from the others.
 // ============================================================
 
-#ifdef SLICING_PRB_TRACE
 // ----------------------------------------------------------------------------
-// PRB utilisation from the gNB PHY slot statistics.
-// !! The trace signature below is the 5G-LENA "SlotDataStats" one as we remember it.
-// !! Verify with:  grep -n "SlotDataStats" -A6 contrib/nr/model/nr-gnb-phy.cc
+// PRB utilisation from the gNB PHY slot statistics ("SlotDataStats", fired at the start of
+// every slot, empty ones included). Signature checked against contrib/nr/model/nr-gnb-phy.h.
+// usedReg = RBs x symbols carrying data, availableRb x availableSym = the slot's data area.
 // ----------------------------------------------------------------------------
 static void
 PrbTrace(SliceKpiCollector* kpi,
@@ -72,7 +75,6 @@ PrbTrace(SliceKpiCollector* kpi,
 {
     kpi->NotifyPrb(gnb, slice, usedReg, static_cast<double>(availableRb) * availableSym);
 }
-#endif
 
 int
 main(int argc, char* argv[])
@@ -82,18 +84,36 @@ main(int argc, char* argv[])
     double episodeLen = 50.0;        // RL episode length [s]
     double appStart = 1.0;           // traffic + episode start [s]
     uint32_t windowMs = 100;         // KPI step / agent decision interval [ms]
-    std::string hoMode = "scripted"; // scripted | off
+    std::string hoMode = "scripted"; // scripted (A3 detect-only) | rrc (real HO: crashes) | off
     double hoHyst = 3.0;             // dB  (A3-style hysteresis on the RSRP proxy)
     double hoTttMs = 100.0;          // ms  (time-to-trigger)
     double hoDwell = 1.0;            // s   (min time between two handovers of one UE)
     double hoPlExp = 3.5;            // path-loss exponent of the RSRP proxy
     bool trafficPhases = true;       // 4-phase schedule (Table 5.3) vs. constant baseline
     double loadScale = 1.0;          // multiplies every traffic rate
+    double urllcScale = 1.0;         // per-slice rate multipliers (calibration, on top of loadScale)
+    double embbScale = 1.0;
+    double mmtcScale = 1.0;
+    double shareBudget = 1.5;        // shared DL symbol budget per gNB, in BWP-equivalents
+    std::string uePlacement = "cell"; // cell: UE u served by gNB u%3, moves in a disc around it
+                                      // area: uniform over the whole 500x500 m area (old)
+    double cellRadius = 120.0;       // [m] disc radius for uePlacement=cell
+    double attackTime = -1.0;        // [s, episode-relative] adversarial mMTC injection (<0 off)
+    double attackFrac = 0.5;         // fraction of UEs whose mMTC flow misbehaves
+    double attackMult = 100.0;       // rate multiplier of the misbehaving mMTC flows
+    uint32_t openGymPort = 0;        // >0: run as ns3-gym environment on this port
+    uint32_t startMcsDl = 6;         // DL MCS used until the first CQI arrives (see note below)
+    bool prbTrace = true;            // real PRB utilisation from the PHY (false = tput proxy)
+    uint32_t rlcBufBytes = 262144;   // RLC UM tx buffer per bearer; overflow = real packet drop
+    double slaUrllcMs = 1.0;         // p99 delay budgets for the normalised delay KPI
+    double slaEmbbMs = 300.0;
+    double slaMmtcMs = 60.0;
     bool weightTest = false;  // eMBB share 25 % between +10 s and +20 s (checks that weights work)
     bool flowmon = false;     // legacy FlowMonitor end-of-run CSVs (slow)
     uint32_t printEvery = 50; // console KPI line every N steps (0 = off)
     bool verbose = false;
     bool pcap = false;
+    bool nrTraces = false; // 5G-LENA PHY/MAC trace files (RxPacketTrace*, DlMacStats ...)
     uint32_t seed = 42;
     uint32_t run = 1;
     std::string prefix = "major";
@@ -103,18 +123,40 @@ main(int argc, char* argv[])
     cmd.AddValue("episodeLen", "RL episode length in seconds", episodeLen);
     cmd.AddValue("appStart", "Traffic/episode start time in seconds", appStart);
     cmd.AddValue("windowMs", "KPI window = agent step in ms", windowMs);
-    cmd.AddValue("hoMode", "Handover trigger: scripted | off", hoMode);
+    cmd.AddValue("hoMode",
+                 "scripted = A3 detect-only (5G-LENA has no NR handover) | rrc = request real "
+                 "RRC handover (segfaults on unpatched 5G-LENA) | off",
+                 hoMode);
     cmd.AddValue("hoHyst", "A3-style hysteresis in dB", hoHyst);
     cmd.AddValue("hoTttMs", "A3-style time-to-trigger in ms", hoTttMs);
     cmd.AddValue("hoDwell", "Minimum seconds between two handovers of a UE", hoDwell);
     cmd.AddValue("hoPlExp", "Path-loss exponent of the RSRP proxy", hoPlExp);
     cmd.AddValue("trafficPhases", "Enable the 4-phase traffic schedule", trafficPhases);
     cmd.AddValue("loadScale", "Global traffic rate multiplier", loadScale);
+    cmd.AddValue("urllcScale", "uRLLC rate multiplier (on top of loadScale)", urllcScale);
+    cmd.AddValue("embbScale", "eMBB rate multiplier (on top of loadScale)", embbScale);
+    cmd.AddValue("mmtcScale", "mMTC rate multiplier (on top of loadScale)", mmtcScale);
+    cmd.AddValue("uePlacement", "cell (UE u near gNB u%3) | area (uniform over 500x500 m)", uePlacement);
+    cmd.AddValue("cellRadius", "Disc radius around the gNB for uePlacement=cell [m]", cellRadius);
+    cmd.AddValue("attackTime", "Adversarial mMTC start [s after episode start], <0 = off", attackTime);
+    cmd.AddValue("attackFrac", "Fraction of UEs with a misbehaving mMTC flow", attackFrac);
+    cmd.AddValue("attackMult", "Rate multiplier of the misbehaving mMTC flows", attackMult);
+    cmd.AddValue("openGymPort", "ns3-gym port (0 = no RL agent, static equal weights)", openGymPort);
+    cmd.AddValue("shareBudget",
+                 "Shared DL symbol budget per gNB in BWP-equivalents (0.1-3; 3 = no trade-off)",
+                 shareBudget);
+    cmd.AddValue("prbTrace", "PRB utilisation from the PHY slot trace (else tput proxy)", prbTrace);
+    cmd.AddValue("rlcBufBytes", "RLC UM tx buffer per bearer in bytes (overflow = drop)", rlcBufBytes);
+    cmd.AddValue("slaUrllcMs", "uRLLC p99 delay budget [ms]", slaUrllcMs);
+    cmd.AddValue("slaEmbbMs", "eMBB p99 delay budget [ms]", slaEmbbMs);
+    cmd.AddValue("slaMmtcMs", "mMTC p99 delay budget [ms]", slaMmtcMs);
+    cmd.AddValue("startMcsDl", "DL MCS used before the first CQI report (5G-LENA default 0)", startMcsDl);
     cmd.AddValue("weightTest", "Throttle eMBB share between +10 s and +20 s", weightTest);
     cmd.AddValue("flowmon", "Also write legacy FlowMonitor CSVs", flowmon);
     cmd.AddValue("printEvery", "Print a KPI line every N steps", printEvery);
     cmd.AddValue("verbose", "Enable NS_LOG", verbose);
     cmd.AddValue("pcap", "Enable PCAP traces on P2P links", pcap);
+    cmd.AddValue("nrTraces", "Enable 5G-LENA PHY/MAC trace files", nrTraces);
     cmd.AddValue("seed", "RngSeedManager seed", seed);
     cmd.AddValue("run", "RngSeedManager run number (independent streams)", run);
     cmd.AddValue("prefix", "Output file prefix", prefix);
@@ -123,8 +165,11 @@ main(int argc, char* argv[])
     RngSeedManager::SetSeed(seed);
     RngSeedManager::SetRun(run);
 
-    const double simTime = appStart + episodeLen;
     const uint32_t nSteps = static_cast<uint32_t>(std::lround(episodeLen * 1000.0 / windowMs));
+    // gym mode: one extra window whose KPIs are the observation returned by reset()
+    const bool gym = openGymPort > 0;
+    const uint32_t nWindows = gym ? nSteps + 1 : nSteps;
+    const double simTime = appStart + nWindows * windowMs / 1000.0;
     const uint32_t nGnb = 3;
 
     if (verbose)
@@ -135,7 +180,9 @@ main(int argc, char* argv[])
     }
 
     Config::SetDefault("ns3::LteEnbRrc::SrsPeriodicity", UintegerValue(320));
-    Config::SetDefault("ns3::LteRlcUm::MaxTxBufferSize", UintegerValue(999999999));
+    // Finite RLC buffer: under overload packets are really dropped instead of queueing forever
+    // (with 999999999 B the "drop" KPI only ever measured lateness).
+    Config::SetDefault("ns3::LteRlcUm::MaxTxBufferSize", UintegerValue(rlcBufBytes));
     // NOTE: the former ns3::A3RsrpHandoverAlgorithm defaults were removed on purpose:
     // they configure an LTE-only algorithm that is not installed on NR gNBs. The A3-style
     // trigger is now implemented in handover-manager.h and configured with --hoHyst/--hoTttMs.
@@ -164,23 +211,58 @@ main(int argc, char* argv[])
     gnbMobility.SetPositionAllocator(gnbPositionAlloc);
     gnbMobility.Install(gnbNodes);
 
-    Ptr<RandomBoxPositionAllocator> uePositionAlloc = CreateObject<RandomBoxPositionAllocator>();
-    uePositionAlloc->SetAttribute("X",
-                                  StringValue("ns3::UniformRandomVariable[Min=0.0|Max=500.0]"));
-    uePositionAlloc->SetAttribute("Y",
-                                  StringValue("ns3::UniformRandomVariable[Min=0.0|Max=500.0]"));
-    uePositionAlloc->SetAttribute("Z", StringValue("ns3::ConstantRandomVariable[Constant=1.5]"));
-
-    MobilityHelper ueMobility;
-    ueMobility.SetMobilityModel("ns3::RandomWaypointMobilityModel",
-                                "Speed",
-                                StringValue("ns3::UniformRandomVariable[Min=1.0|Max=5.0]"),
-                                "Pause",
-                                StringValue("ns3::UniformRandomVariable[Min=1.0|Max=5.0]"),
-                                "PositionAllocator",
-                                PointerValue(uePositionAlloc));
-    ueMobility.SetPositionAllocator(uePositionAlloc);
-    ueMobility.Install(ueNodes);
+    if (uePlacement == "area")
+    {
+        Ptr<RandomBoxPositionAllocator> uePositionAlloc =
+            CreateObject<RandomBoxPositionAllocator>();
+        uePositionAlloc->SetAttribute("X",
+                                      StringValue("ns3::UniformRandomVariable[Min=0.0|Max=500.0]"));
+        uePositionAlloc->SetAttribute("Y",
+                                      StringValue("ns3::UniformRandomVariable[Min=0.0|Max=500.0]"));
+        uePositionAlloc->SetAttribute("Z",
+                                      StringValue("ns3::ConstantRandomVariable[Constant=1.5]"));
+        MobilityHelper ueMobility;
+        ueMobility.SetMobilityModel("ns3::RandomWaypointMobilityModel",
+                                    "Speed",
+                                    StringValue("ns3::UniformRandomVariable[Min=1.0|Max=5.0]"),
+                                    "Pause",
+                                    StringValue("ns3::UniformRandomVariable[Min=1.0|Max=5.0]"),
+                                    "PositionAllocator",
+                                    PointerValue(uePositionAlloc));
+        ueMobility.SetPositionAllocator(uePositionAlloc);
+        ueMobility.Install(ueNodes);
+    }
+    else
+    {
+        // Balanced: UE u belongs to gNB u % 3 and walks (random waypoint) inside a disc of
+        // radius cellRadius around it. 5G-LENA has no NR handover, so keeping UEs near their
+        // serving gNB avoids UEs drifting into another cell while still attached to the old one.
+        NS_ABORT_MSG_IF(uePlacement != "cell", "--uePlacement must be cell or area");
+        for (uint32_t g = 0; g < nGnb; ++g)
+        {
+            const Vector c = gnbNodes.Get(g)->GetObject<MobilityModel>()->GetPosition();
+            Ptr<UniformDiscPositionAllocator> disc = CreateObject<UniformDiscPositionAllocator>();
+            disc->SetX(c.x);
+            disc->SetY(c.y);
+            disc->SetZ(1.5);
+            disc->SetRho(cellRadius);
+            NodeContainer mine;
+            for (uint32_t u = g; u < nUe; u += nGnb)
+            {
+                mine.Add(ueNodes.Get(u));
+            }
+            MobilityHelper ueMobility;
+            ueMobility.SetMobilityModel("ns3::RandomWaypointMobilityModel",
+                                        "Speed",
+                                        StringValue("ns3::UniformRandomVariable[Min=1.0|Max=5.0]"),
+                                        "Pause",
+                                        StringValue("ns3::UniformRandomVariable[Min=1.0|Max=5.0]"),
+                                        "PositionAllocator",
+                                        PointerValue(disc));
+            ueMobility.SetPositionAllocator(disc);
+            ueMobility.Install(mine);
+        }
+    }
 
     Ptr<ListPositionAllocator> corePositionAlloc = CreateObject<ListPositionAllocator>();
     corePositionAlloc->Add(Vector(250.0, -50.0, 0.0));
@@ -277,6 +359,12 @@ main(int argc, char* argv[])
 
     // (1d) the weighted PF scheduler is now the one actually installed.
     nrHelper->SetSchedulerTypeId(NrMacSchedulerWeightedPF::GetTypeId());
+    // 5G-LENA starts every UE at MCS 0 and only measures DL CQI on received PDSCH. With the
+    // shared budget a slice may get only ~4 symbols per slot split over many UEs; at MCS 0 each
+    // TB is then < 10 bytes, CreateDlDci() refuses it, nothing is ever sent, no CQI ever
+    // arrives and the slice is starved forever (seen as rx = 0 for uRLLC/mMTC on busy gNBs).
+    // A higher starting MCS makes the first TBs large enough; link adaptation takes over after.
+    nrHelper->SetSchedulerAttribute("StartingMcsDl", UintegerValue(startMcsDl));
 
     // ==========================================
     // Install devices
@@ -332,6 +420,11 @@ main(int argc, char* argv[])
     // ==========================================
     auto kpi = std::make_unique<SliceKpiCollector>(nGnb, nUe, MilliSeconds(windowMs), prefix);
     kpi->SetUeNodes(ueNodes);
+    {
+        SlaTargets sla;
+        sla.delayBudgetMs = {{slaUrllcMs, slaEmbbMs, slaMmtcMs}};
+        kpi->SetSlaTargets(sla);
+    }
 
     // (1a) handover: traces on the RRC objects (must be after attach so the RRCs exist)
     auto ho = std::make_unique<HandoverManager>(nrHelper, enbNetDev, ueNetDev, gnbNodes, ueNodes);
@@ -342,11 +435,17 @@ main(int argc, char* argv[])
                         ho.get(),
                         std::string("after-attach"));
 
-    // (1d) run-time control hooks
-    auto ctl = std::make_unique<SliceControl>(nrHelper, enbNetDev, kpi.get());
+    // (1d) run-time control hooks (shared symbol budget => zero-sum slice trade-off, D1)
+    auto ctl = std::make_unique<SliceControl>(nrHelper,
+                                              enbNetDev,
+                                              kpi.get(),
+                                              0.05,
+                                              30.0,
+                                              43.0,
+                                              shareBudget);
+    std::cout << "[CTL] shareBudget=" << ctl->GetShareBudget() << " BWP-equivalents per gNB\n";
 
-#ifdef SLICING_PRB_TRACE
-    for (uint32_t g = 0; g < nGnb; ++g)
+    for (uint32_t g = 0; prbTrace && g < nGnb; ++g)
     {
         for (uint32_t s = 0; s < NUM_SLICES; ++s)
         {
@@ -355,7 +454,6 @@ main(int argc, char* argv[])
                                              MakeBoundCallback(&PrbTrace, kpi.get(), g, s));
         }
     }
-#endif
 
     // ==========================================
     // Bearers + traffic (all three flows are UdpClient/UdpServer pairs)
@@ -371,7 +469,27 @@ main(int argc, char* argv[])
     {
         phaseTable.resize(1); // constant baseline
     }
-    auto phases = std::make_unique<TrafficPhaseController>(phaseTable, embbBytes, loadScale);
+    auto phases = std::make_unique<TrafficPhaseController>(
+        phaseTable,
+        embbBytes,
+        std::array<double, NUM_SLICES>{
+            {loadScale * urllcScale, loadScale * embbScale, loadScale * mmtcScale}});
+    if (attackTime >= 0.0)
+    {
+        phases->SetAttack(attackTime, attackFrac, attackMult, nUe);
+    }
+
+    // ns3-gym bridge (Tier 1): the agent acts at the end of every KPI window
+    Ptr<SliceGymEnv> gymEnv;
+    if (gym)
+    {
+        gymEnv = CreateObject<SliceGymEnv>(kpi.get(), ctl.get(), nGnb, nWindows, 30.0, 43.0);
+        gymEnv->SetOpenGymInterface(CreateObject<OpenGymInterface>(openGymPort));
+        TrafficPhaseController* ph = phases.get();
+        gymEnv->SetInfoFn(
+            [ph]() { return std::string("attack=") + (ph->AttackActive() ? "1" : "0"); });
+        std::cout << "[GYM] port " << openGymPort << ", " << nWindows << " states per episode\n";
+    }
     kpi->SetPhaseFn([&phases]() { return phases->CurrentPhase(); });
 
     const uint16_t dlPortURLLC = 3000;
@@ -448,15 +566,17 @@ main(int argc, char* argv[])
         {
             initialGnb[u] = ho->ServingGnb(u);
         }
-        phases->Schedule();                         // (1c) phase changes
-        kpi->Start(nSteps);                         // (1b) first window starts now
-        ctl->SetSliceWeightsAll({{1.0, 1.0, 1.0}}); // (1d) equal weights => all shares 100 %
+        phases->Schedule(); // (1c) phase changes
+        kpi->Start(nWindows); // (1b) first window starts now
+        // (1d) equal weights => every slice gets shareBudget/3 of its BWP symbols
+        ctl->SetSliceWeightsAll({{1.0, 1.0, 1.0}});
         for (uint32_t g = 0; g < nGnb; ++g)
         {
             ctl->SetTxPowerFraction(g, 1.0);
         }
-        if (hoMode == "scripted")
+        if (hoMode == "scripted" || hoMode == "rrc")
         {
+            ho->SetRrcHandover(hoMode == "rrc");
             ho->StartScripted(MilliSeconds(windowMs),
                               hoHyst,
                               MilliSeconds(static_cast<int64_t>(hoTttMs)),
@@ -467,20 +587,27 @@ main(int argc, char* argv[])
 
     if (weightTest)
     {
-        // Proof that the weights act: eMBB throughput must drop in [+10 s, +20 s).
-        Simulator::Schedule(Seconds(appStart + 10.0),
-                            [&]() { ctl->SetSliceWeightsAll({{1.0, 0.25, 1.0}}); });
-        Simulator::Schedule(Seconds(appStart + 20.0),
-                            [&]() { ctl->SetSliceWeightsAll({{1.0, 1.0, 1.0}}); });
+        // Proof that the weights act: with the shared budget, eMBB (weight 0.25 vs 1, 1) gets a
+        // smaller share in [+10 s, +20 s) while uRLLC and mMTC get a larger one.
+        Simulator::Schedule(Seconds(appStart + 10.0), [&]() {
+            ctl->SetSliceWeightsAll({{1.0, 0.25, 1.0}});
+            const auto& s = ctl->GetShares(0);
+            std::cout << "[WEIGHT-TEST] t=" << Simulator::Now().GetSeconds()
+                      << "s shares gNB0 uRLLC/eMBB/mMTC = " << s[0] << "/" << s[1] << "/" << s[2]
+                      << "\n";
+        });
+        Simulator::Schedule(Seconds(appStart + 20.0), [&]() {
+            ctl->SetSliceWeightsAll({{1.0, 1.0, 1.0}});
+            const auto& s = ctl->GetShares(0);
+            std::cout << "[WEIGHT-TEST] t=" << Simulator::Now().GetSeconds()
+                      << "s shares gNB0 uRLLC/eMBB/mMTC = " << s[0] << "/" << s[1] << "/" << s[2]
+                      << "\n";
+        });
     }
 
-    if (printEvery > 0)
-    {
-        kpi->SetStepCallback([printEvery, nGnb](const StepKpi& r) {
-            if (r.step % printEvery != 0)
-            {
-                return;
-            }
+    kpi->SetStepCallback([printEvery, nGnb, gymEnv](const StepKpi& r) {
+        if (printEvery > 0 && r.step % printEvery == 0)
+        {
             std::cout << "[STEP " << r.step << "] t=" << r.t << "s phase=" << r.phase;
             for (uint32_t g = 0; g < nGnb; ++g)
             {
@@ -491,8 +618,12 @@ main(int argc, char* argv[])
                           << k.slice[SLICE_URLLC].p99DelayMs << "ms";
             }
             std::cout << "\n";
-        });
-    }
+        }
+        if (gymEnv)
+        {
+            gymEnv->OnStep(r); // blocks until the Python agent has answered
+        }
+    });
 
     // ==========================================
     // Flow Monitor (legacy end-of-run statistics; off by default)
@@ -504,8 +635,17 @@ main(int argc, char* argv[])
         monitor = flowmonHelper.InstallAll();
     }
 
+    if (nrTraces)
+    {
+        nrHelper->EnableTraces();
+    }
+
     Simulator::Stop(Seconds(simTime + 0.5));
     Simulator::Run();
+    if (gymEnv)
+    {
+        gymEnv->NotifySimulationEnd(); // final handshake so Python can close cleanly
+    }
 
     // ==========================================
     // Post-run

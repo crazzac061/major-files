@@ -1,78 +1,177 @@
-import argparse, os, json, numpy as np, torch
+"""Train one learned controller (SAC-CTDE, single-agent SAC or DDQN) on the mock or ns-3 backend.
+
+    python -m ai.train --algo sac_ctde --backend mock --seed 0 --episodes 100
+    python -m ai.train --algo sac_ctde --backend ns3 --seed 0 --episodes 60 --start 5000 \
+        --eval-every 10 --eval-eps 2 --sim-args "--embbScale=0.6 --shareBudget=1.5"
+
+Output in <out>/<algo>/seed<k>/: tensorboard events, warm_buffer.npz, norm.npz, best.pt, last.pt,
+lstm_best.pt, lstm_last.pt, train_log.csv, summary.json and ckpt/ (for --resume).
+On ns-3 every episode is one run of the simulator; its CSVs go to <run>/ns3/{train,eval}/.
+"""
+import argparse
+import json
+import os
+import shlex
+
+import numpy as np
+import torch
 from torch.utils.tensorboard import SummaryWriter
-from ai.spec import *
+
+from ai.spec import EPISODE_STEPS, NONRT_EVERY, OBS_DIM, SPEC_VERSION
 from ai.envs.mock_backend import MockBackend
 from ai.envs.slice_env import SliceEnv
 from ai.rl.replay import Replay
 from ai.rl.normalizer import RunningNorm
-from ai.rl.sac_ctde import SACCTDE
 from ai.rl.lstm_pred import TrafficPredictor
+from ai.rl.agents import ALGOS, make_agent
 from ai.baselines import heuristic_action, random_action
 from ai.evaluate import run_episode, sac_policy
 from ai.reward import sla_met
-REWARD_SCALE = 1.0
 
-def make_backend(a):
-    if a.backend == "mock": return MockBackend()
+REWARD_SCALE = 1.0
+TRAIN_SEED_BASE, WARM_SEED_OFFSET, EVAL_SEED_BASE = 100_000, 50_000, 9_000_000
+
+
+def make_backend(a, tag):
+    if a.backend == "mock":
+        return MockBackend()
     from ai.envs.ns3_backend import Ns3Backend
-    return Ns3Backend(port=a.port, sim_dir=a.sim_dir)
+    return Ns3Backend(sim_args=shlex.split(a.sim_args), out_dir=f"{a.run_dir}/ns3/{tag}",
+                      sim_bin=a.sim_bin, timeout_s=a.ns3_timeout, keep_logs=True)
+
 
 def collect(env, buf, n, fn, seed0, bonus=0.0):
     ep = 0
     while buf.size < n:
         obs, _ = env.reset(seed=seed0 + ep); ep += 1
+        env.set_w_a1(np.ones(3) / 3)
         for _ in range(EPISODE_STEPS):
             a01 = fn(obs); obs2, r, _, tr, inf = env.step(a01)
-            buf.add(obs, a01 * 2 - 1, r.sum() * REWARD_SCALE + bonus * float(sla_met(inf["c"])), obs2); obs = obs2
-            if buf.size >= n or tr: break
+            buf.add(obs, a01 * 2 - 1, r.sum() * REWARD_SCALE + bonus * float(sla_met(inf["c"])), obs2)
+            obs = obs2
+            if buf.size >= n or tr:
+                break
+    fin = getattr(env.backend, "finish_episode", None)
+    if fin:
+        fin()
+
+
+# ---------------------------------------------------------------- checkpoint / resume
+def save_ckpt(d, agent, buf, norm, pred, state):
+    os.makedirs(d, exist_ok=True)
+    agent.save(f"{d}/agent.pt"); buf.save(f"{d}/replay.npz"); norm.save(f"{d}/norm.npz")
+    torch.save({"net": pred.net.state_dict(), "opt": pred.opt.state_dict(), "eps": pred.eps,
+                "ready": pred.ready}, f"{d}/lstm.pt")
+    state = {**state, "np_rng": np.random.get_state()[1].tolist(), "np_pos": int(np.random.get_state()[2])}
+    json.dump(state, open(f"{d}/state.tmp", "w")); os.replace(f"{d}/state.tmp", f"{d}/state.json")
+
+
+def load_ckpt(d, agent, buf, norm, pred):
+    agent.load(f"{d}/agent.pt"); buf.load(f"{d}/replay.npz"); norm.load(f"{d}/norm.npz")
+    p = torch.load(f"{d}/lstm.pt", weights_only=False)
+    pred.net.load_state_dict(p["net"]); pred.opt.load_state_dict(p["opt"])
+    pred.eps, pred.ready = p["eps"], p["ready"]
+    st = json.load(open(f"{d}/state.json"))
+    np.random.set_state(("MT19937", np.array(st.pop("np_rng"), np.uint32), st.pop("np_pos"), 0, 0.0))
+    return st
+
 
 def main():
     p = argparse.ArgumentParser()
+    p.add_argument("--algo", choices=ALGOS, default="sac_ctde")
     p.add_argument("--seed", type=int, default=0); p.add_argument("--episodes", type=int, default=100)
     p.add_argument("--warm", choices=["heuristic", "random"], default="heuristic")
-    p.add_argument("--start", type=int, default=5000); p.add_argument("--randomize-wa1", action="store_true")
-    p.add_argument("--backend", default="mock"); p.add_argument("--port", type=int, default=5555)
-    p.add_argument("--lr", type=float, default=3e-4); p.add_argument("--bonus", type=float, default=0.0); p.add_argument("--gamma", type=float, default=0.9); p.add_argument("--sim-dir", default="sim"); p.add_argument("--out", default="runs/exp")
+    p.add_argument("--start", type=int, default=5000, help="warm-start transitions (heuristic/random)")
+    p.add_argument("--randomize-wa1", action="store_true")
+    p.add_argument("--backend", choices=["mock", "ns3"], default="mock")
+    p.add_argument("--sim-args", default="", help='extra slicing-sim options, e.g. "--embbScale=0.6"')
+    p.add_argument("--sim-bin", default=None, help="slicing-sim program (default: build/ ...)")
+    p.add_argument("--ns3-timeout", type=float, default=900, help="s without a message from ns-3")
+    p.add_argument("--lr", type=float, default=3e-4); p.add_argument("--bonus", type=float, default=0.0)
+    p.add_argument("--gamma", type=float, default=0.9); p.add_argument("--batch", type=int, default=256)
+    p.add_argument("--updates-per-step", type=int, default=1)
+    p.add_argument("--eval-every", type=int, default=5); p.add_argument("--eval-eps", type=int, default=5)
+    p.add_argument("--out", default="runs/exp"); p.add_argument("--resume", action="store_true")
+    p.add_argument("--threads", type=int, default=1, help="torch threads (keep 1 for parallel seeds)")
     a = p.parse_args()
 
+    torch.set_num_threads(a.threads)
     np.random.seed(a.seed); torch.manual_seed(a.seed)
-    out = f"{a.out}/seed{a.seed}"; os.makedirs(out, exist_ok=True)
+    a.run_dir = out = f"{a.out}/{a.algo}/seed{a.seed}"; os.makedirs(out, exist_ok=True)
+    json.dump(vars(a), open(f"{out}/args.json", "w"), indent=1)
     tb = SummaryWriter(out)
     dev = "cuda" if torch.cuda.is_available() else "cpu"
 
-    pred = TrafficPredictor(); env = SliceEnv(make_backend(a), predictor=pred)
-    buf, norm, agent = Replay(), RunningNorm(OBS_DIM), SACCTDE(lr=a.lr, gamma=a.gamma, device=dev)
+    pred = TrafficPredictor()
+    env = SliceEnv(make_backend(a, "train"), predictor=pred)
+    env_ev = SliceEnv(make_backend(a, "eval"), predictor=pred)
+    buf, norm = Replay(), RunningNorm(OBS_DIM)
+    agent = make_agent(a.algo, lr=a.lr, gamma=a.gamma, device=dev)
 
-    fn = (lambda o: heuristic_action(o)) if a.warm == "heuristic" else (lambda o: random_action(o))
-    collect(env, buf, a.start, fn, seed0=a.seed * 100_000 + 50_000, bonus=a.bonus)
-    buf.save(f"{out}/warm_buffer.npz")
-    norm.fit(buf.o[:buf.size].reshape(-1, OBS_DIM)); norm.save(f"{out}/norm.npz")
+    ck = f"{out}/ckpt"
+    if a.resume and os.path.exists(f"{ck}/state.json"):
+        st = load_ckpt(ck, agent, buf, norm, pred)
+        ep0, gstep, best = st["episode"], st["gstep"], st["best"]
+        print(f"resumed at episode {ep0} (gstep {gstep}, best {best:.1f})")
+    else:
+        fn = heuristic_action if a.warm == "heuristic" else random_action
+        collect(env, buf, a.start, fn, seed0=a.seed * TRAIN_SEED_BASE + WARM_SEED_OFFSET, bonus=a.bonus)
+        buf.save(f"{out}/warm_buffer.npz")
+        norm.fit(buf.o[:buf.size].reshape(-1, OBS_DIM)); norm.save(f"{out}/norm.npz")
+        ep0, gstep, best = 0, 0, -1e9
+        open(f"{out}/train_log.csv", "w").write("episode,gstep,train_ret,train_sla,eval_ret,eval_sla\n")
 
-    gstep, best = 0, -1e9
-    for ep in range(a.episodes):
-        obs, _ = env.reset(seed=a.seed * 100_000 + ep)         # training seeds
-        env.set_w_a1(np.ones(3) / 3); seq, ret = [], 0.0
-        for t in range(EPISODE_STEPS):
-            if a.randomize_wa1 and t % NONRT_EVERY == 0: env.set_w_a1(np.random.dirichlet([4, 4, 4]))
-            act = agent.act(norm(obs))
-            obs2, r, _, _, info = env.step((act + 1) / 2)
-            buf.add(obs, act, r.sum() * REWARD_SCALE + a.bonus * float(sla_met(info["c"])), obs2); seq.append(env.last_k6.copy())
-            obs, ret, gstep = obs2, ret + r.sum(), gstep + 1
-            s = agent.update(buf.sample(256, norm, dev))
-            if gstep % 100 == 0:
-                for k, v in s.items(): tb.add_scalar(f"train/{k}", v, gstep)
-        tb.add_scalar("train/episode_return", ret, ep)
-        pred.add_episode(np.array(seq)); l = pred.train(steps=100)
-        if l is not None: tb.add_scalar("train/lstm_mse", l, ep)
+    log = open(f"{out}/train_log.csv", "a")
+    try:
+        for ep in range(ep0, a.episodes):
+            obs, _ = env.reset(seed=a.seed * TRAIN_SEED_BASE + ep)       # training seeds
+            env.set_w_a1(np.ones(3) / 3); seq, ret, sla = [], 0.0, []
+            for t in range(EPISODE_STEPS):
+                if a.randomize_wa1 and t % NONRT_EVERY == 0:
+                    env.set_w_a1(np.random.dirichlet([4, 4, 4]))
+                act = agent.act(norm(obs))
+                obs2, r, _, trunc, info = env.step((act + 1) / 2)
+                buf.add(obs, act, r.sum() * REWARD_SCALE + a.bonus * float(sla_met(info["c"])), obs2)
+                seq.append(env.last_k6.copy()); sla.append(sla_met(info["c"]))
+                obs, ret, gstep = obs2, ret + r.sum(), gstep + 1
+                for _ in range(a.updates_per_step):
+                    s = agent.update(buf.sample(a.batch, norm, dev))
+                if gstep % 100 == 0:
+                    for k, v in s.items():
+                        tb.add_scalar(f"train/{k}", v, gstep)
+                if trunc:
+                    break
+            if getattr(env.backend, "finish_episode", None):
+                env.backend.finish_episode()
+            tb.add_scalar("train/episode_return", ret, ep)
+            tb.add_scalar("train/sla_rate", float(np.mean(sla)), ep)
+            pred.add_episode(np.array(seq)); l = pred.train(steps=100)
+            if l is not None:
+                tb.add_scalar("train/lstm_mse", l, ep)
 
-        if (ep + 1) % 5 == 0:                                   # held-out evaluation seeds
-            ev = [run_episode(env, sac_policy(agent, norm), 9_000_000 + k) for k in range(5)]
-            m = {k: float(np.mean([e[k] for e in ev])) for k in ev[0]}
-            for k, v in m.items(): tb.add_scalar(f"eval/{k}", v, ep)
-            print(f"ep {ep+1:3d} train_ret {ret:8.1f} eval_ret {m['ret']:8.1f} sla {m['sla_rate']:.3f}")
-            agent.save(f"{out}/last.pt"); torch.save(pred.net.state_dict(), f"{out}/lstm_last.pt")
-            if m["ret"] > best: best = m["ret"]; agent.save(f"{out}/best.pt"); torch.save(pred.net.state_dict(), f"{out}/lstm_best.pt")
-    json.dump({"best_eval_ret": best, "spec": SPEC_VERSION}, open(f"{out}/summary.json", "w"))
+            ev_ret = ev_sla = float("nan")
+            if (ep + 1) % a.eval_every == 0 or ep + 1 == a.episodes:     # held-out evaluation seeds
+                ev = [run_episode(env_ev, sac_policy(agent, norm), EVAL_SEED_BASE + k)
+                      for k in range(a.eval_eps)]
+                m = {k: float(np.mean([e[k] for e in ev])) for k in ev[0]}
+                for k, v in m.items():
+                    tb.add_scalar(f"eval/{k}", v, ep)
+                ev_ret, ev_sla = m["ret"], m["sla_rate"]
+                print(f"[{a.algo} s{a.seed}] ep {ep+1:3d} train_ret {ret:8.1f} "
+                      f"eval_ret {ev_ret:8.1f} sla {ev_sla:.3f}", flush=True)
+                agent.save(f"{out}/last.pt"); torch.save(pred.net.state_dict(), f"{out}/lstm_last.pt")
+                if ev_ret > best:
+                    best = ev_ret; agent.save(f"{out}/best.pt")
+                    torch.save(pred.net.state_dict(), f"{out}/lstm_best.pt")
+                save_ckpt(ck, agent, buf, norm, pred, {"episode": ep + 1, "gstep": gstep, "best": best})
+            log.write(f"{ep+1},{gstep},{ret:.4f},{np.mean(sla):.4f},{ev_ret:.4f},{ev_sla:.4f}\n"); log.flush()
+    finally:
+        env.backend.close() if hasattr(env.backend, "close") else None
+        env_ev.backend.close() if hasattr(env_ev.backend, "close") else None
+        log.close(); tb.close()
+    json.dump({"algo": a.algo, "best_eval_ret": best, "episodes": a.episodes, "spec": SPEC_VERSION},
+              open(f"{out}/summary.json", "w"))
+
 
 if __name__ == "__main__":
     main()
