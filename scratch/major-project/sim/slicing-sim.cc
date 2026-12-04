@@ -29,12 +29,17 @@
 #include "ns3/nr-point-to-point-epc-helper.h"
 #include "ns3/point-to-point-module.h"
 
+#include <algorithm>
+#include <array>
 #include <fstream>
 #include <iomanip>
 #include <map>
 #include <memory>
 #include <vector>
 
+#include "ns3/lte-radio-bearer-info.h"
+#include "ns3/lte-rlc-um.h"
+#include "ns3/lte-ue-rrc.h"
 #include "ns3/sfnsf.h"
 
 using namespace ns3;
@@ -98,6 +103,19 @@ main(int argc, char* argv[])
     std::string uePlacement = "cell"; // cell: UE u served by gNB u%3, moves in a disc around it
                                       // area: uniform over the whole 500x500 m area (old)
     double cellRadius = 120.0;       // [m] disc radius for uePlacement=cell
+    double phaseCycleS = 0.0;        // repeat the traffic phases every N s (0 = once; Non-RT: 50)
+    // UE-side (DL receiver) RLC UM t-Reordering per slice. ns-3's LTE default is 100 ms: a single
+    // lost HARQ block then holds every later uRLLC packet for up to 100 ms (p99 ~ 150-190 ms
+    // even without contention). NR RLC UM has no reordering (TS 38.322, only t-Reassembly,
+    // configured per bearer), so a short value for uRLLC is the NR-like setting. eMBB keeps a
+    // longer one because its HARQ retransmissions (numerology 1) take several ms.
+    double rlcReorderUrllcMs = 1.0;
+    double rlcReorderEmbbMs = 50.0;
+    double rlcReorderMmtcMs = 20.0;
+    // DL BLER target of the uRLLC BWP's link adaptation (needs the TargetBler patch of NrAmc).
+    // 5G-LENA uses 10 % everywhere; every uRLLC HARQ retransmission costs > 1 ms, so the p99
+    // delay cannot meet 1 ms at 10 % BLER. eMBB and mMTC keep 10 %.
+    double urllcBler = 0.01;
     double attackTime = -1.0;        // [s, episode-relative] adversarial mMTC injection (<0 off)
     double attackFrac = 0.5;         // fraction of UEs whose mMTC flow misbehaves
     double attackMult = 100.0;       // rate multiplier of the misbehaving mMTC flows
@@ -132,6 +150,7 @@ main(int argc, char* argv[])
     cmd.AddValue("hoDwell", "Minimum seconds between two handovers of a UE", hoDwell);
     cmd.AddValue("hoPlExp", "Path-loss exponent of the RSRP proxy", hoPlExp);
     cmd.AddValue("trafficPhases", "Enable the 4-phase traffic schedule", trafficPhases);
+    cmd.AddValue("phaseCycleS", "Repeat the traffic phases every N s (0 = play once)", phaseCycleS);
     cmd.AddValue("loadScale", "Global traffic rate multiplier", loadScale);
     cmd.AddValue("urllcScale", "uRLLC rate multiplier (on top of loadScale)", urllcScale);
     cmd.AddValue("embbScale", "eMBB rate multiplier (on top of loadScale)", embbScale);
@@ -147,6 +166,10 @@ main(int argc, char* argv[])
                  shareBudget);
     cmd.AddValue("prbTrace", "PRB utilisation from the PHY slot trace (else tput proxy)", prbTrace);
     cmd.AddValue("rlcBufBytes", "RLC UM tx buffer per bearer in bytes (overflow = drop)", rlcBufBytes);
+    cmd.AddValue("rlcReorderUrllcMs", "UE RLC UM t-Reordering for uRLLC [ms] (<=0: ns-3 default)", rlcReorderUrllcMs);
+    cmd.AddValue("rlcReorderEmbbMs", "UE RLC UM t-Reordering for eMBB [ms] (<=0: ns-3 default)", rlcReorderEmbbMs);
+    cmd.AddValue("rlcReorderMmtcMs", "UE RLC UM t-Reordering for mMTC [ms] (<=0: ns-3 default)", rlcReorderMmtcMs);
+    cmd.AddValue("urllcBler", "DL BLER target of the uRLLC BWP link adaptation (5G-LENA: 0.1)", urllcBler);
     cmd.AddValue("slaUrllcMs", "uRLLC p99 delay budget [ms]", slaUrllcMs);
     cmd.AddValue("slaEmbbMs", "eMBB p99 delay budget [ms]", slaEmbbMs);
     cmd.AddValue("slaMmtcMs", "mMTC p99 delay budget [ms]", slaMmtcMs);
@@ -384,6 +407,11 @@ main(int argc, char* argv[])
             nrHelper->GetGnbPhy(dev, b)->SetAttribute("TxPower", DoubleValue(txPower));
             nrHelper->GetGnbPhy(dev, b)->SetAttribute("Pattern", StringValue(pattern));
         }
+        // uRLLC BWP (index 0): lower BLER target -> more robust MCS, fewer HARQ retransmissions.
+        // The UE's CQI uses this same AMC object (NrHelper installs it on both sides).
+        auto sched0 = DynamicCast<NrMacSchedulerNs3>(DynamicCast<NrGnbNetDevice>(dev)->GetScheduler(0));
+        NS_ABORT_MSG_IF(!sched0, "uRLLC BWP scheduler is not an NrMacSchedulerNs3");
+        ConstCast<NrAmc>(sched0->GetDlAmc())->SetAttribute("TargetBler", DoubleValue(urllcBler));
         DynamicCast<NrGnbNetDevice>(dev)->UpdateConfig();
     }
     for (auto it = ueNetDev.Begin(); it != ueNetDev.End(); ++it)
@@ -554,6 +582,55 @@ main(int argc, char* argv[])
 
     serverApps.Start(Seconds(appStart));
     clientApps.Start(Seconds(appStart));
+
+    // Per-slice RLC t-Reordering on the UE side (see rlcReorder*Ms). The dedicated bearers are
+    // activated in the order uRLLC, eMBB, mMTC, so they are the three DRBs with the highest EPS
+    // bearer ids (the lowest one, if there are four, is the default bearer).
+    const std::array<double, NUM_SLICES> rlcReorderMs{
+        {rlcReorderUrllcMs, rlcReorderEmbbMs, rlcReorderMmtcMs}};
+    auto applyRlcTimers = [&ueNetDev, nUe, rlcReorderMs]() {
+        uint32_t nSet = 0;
+        uint32_t nUeOk = 0;
+        for (uint32_t u = 0; u < nUe; ++u)
+        {
+            Ptr<NrUeNetDevice> dev = DynamicCast<NrUeNetDevice>(ueNetDev.Get(u));
+            if (!dev || !dev->GetRrc())
+            {
+                continue;
+            }
+            ObjectMapValue drbs;
+            dev->GetRrc()->GetAttribute("DataRadioBearerMap", drbs);
+            std::vector<std::pair<uint8_t, Ptr<LteRlcUm>>> v;
+            for (auto it = drbs.Begin(); it != drbs.End(); ++it)
+            {
+                Ptr<LteDataRadioBearerInfo> info = DynamicCast<LteDataRadioBearerInfo>(it->second);
+                if (info)
+                {
+                    v.emplace_back(info->m_epsBearerIdentity, DynamicCast<LteRlcUm>(info->m_rlc));
+                }
+            }
+            if (v.size() < NUM_SLICES)
+            {
+                continue; // bearers not set up yet
+            }
+            std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+            const size_t off = v.size() - NUM_SLICES;
+            ++nUeOk;
+            for (uint32_t s = 0; s < NUM_SLICES; ++s)
+            {
+                if (v[off + s].second && rlcReorderMs[s] > 0.0)
+                {
+                    v[off + s].second->SetAttribute("ReorderingTimer",
+                                                    TimeValue(Seconds(rlcReorderMs[s] / 1000.0)));
+                    ++nSet;
+                }
+            }
+        }
+        std::cout << "[RLC] t-Reordering uRLLC/eMBB/mMTC = " << rlcReorderMs[0] << "/"
+                  << rlcReorderMs[1] << "/" << rlcReorderMs[2] << " ms set on " << nSet
+                  << " DRBs of " << nUeOk << "/" << nUe << " UEs" << std::endl;
+    };
+    Simulator::Schedule(Seconds(std::max(0.0, appStart - 0.01)), applyRlcTimers);
     serverApps.Stop(Seconds(simTime + 0.2));
     clientApps.Stop(Seconds(simTime));
 
@@ -566,7 +643,7 @@ main(int argc, char* argv[])
         {
             initialGnb[u] = ho->ServingGnb(u);
         }
-        phases->Schedule(); // (1c) phase changes
+        phases->Schedule(phaseCycleS, simTime - appStart); // (1c) phase changes
         kpi->Start(nWindows); // (1b) first window starts now
         // (1d) equal weights => every slice gets shareBudget/3 of its BWP symbols
         ctl->SetSliceWeightsAll({{1.0, 1.0, 1.0}});

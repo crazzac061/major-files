@@ -106,15 +106,25 @@ class TrafficPhaseController
     }
 
     /// Schedule every phase change. Call once, at episode start (Now == episode start).
-    void Schedule()
+    /// Call at the episode start. cycleS > 0 repeats the phase table every cycleS seconds until
+    /// untilS (Non-RT training needs episodes longer than one 50 s cycle); 0 = play it once.
+    void Schedule(double cycleS = 0.0, double untilS = 0.0)
     {
-        for (size_t i = 0; i < m_phases.size(); ++i)
+        for (double base = 0.0;; base += cycleS)
         {
-            Simulator::Schedule(Seconds(m_phases[i].startS),
-                                &TrafficPhaseController::Apply,
-                                this,
-                                i,
-                                true);
+            for (size_t i = 0; i < m_phases.size(); ++i)
+            {
+                const double t = base + m_phases[i].startS;
+                if (base > 0.0 && t >= untilS)
+                {
+                    break;
+                }
+                Simulator::Schedule(Seconds(t), &TrafficPhaseController::Apply, this, i, true);
+            }
+            if (cycleS <= 0.0 || base + cycleS >= untilS)
+            {
+                break;
+            }
         }
         if (m_attackS >= 0.0 && !m_attackers.empty())
         {

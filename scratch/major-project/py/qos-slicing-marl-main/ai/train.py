@@ -43,6 +43,8 @@ def make_backend(a, tag):
 def collect(env, buf, n, fn, seed0, bonus=0.0):
     ep = 0
     while buf.size < n:
+        if hasattr(fn, "reset"):
+            fn.reset()
         obs, _ = env.reset(seed=seed0 + ep); ep += 1
         env.set_w_a1(np.ones(3) / 3)
         for _ in range(EPISODE_STEPS):
@@ -92,6 +94,9 @@ def main():
     p.add_argument("--updates-per-step", type=int, default=1)
     p.add_argument("--eval-every", type=int, default=5); p.add_argument("--eval-eps", type=int, default=5)
     p.add_argument("--out", default="runs/exp"); p.add_argument("--resume", action="store_true")
+    p.add_argument("--init-from", default=None,
+                   help="seed dir of a finished run (e.g. on mock): start from its best.pt, norm.npz "
+                        "and lstm_best.pt (sim-to-sim transfer, then fine-tune on this backend)")
     p.add_argument("--threads", type=int, default=1, help="torch threads (keep 1 for parallel seeds)")
     a = p.parse_args()
 
@@ -106,7 +111,7 @@ def main():
     env = SliceEnv(make_backend(a, "train"), predictor=pred)
     env_ev = SliceEnv(make_backend(a, "eval"), predictor=pred)
     buf, norm = Replay(), RunningNorm(OBS_DIM)
-    agent = make_agent(a.algo, lr=a.lr, gamma=a.gamma, device=dev)
+    agent = make_agent(a.algo, lr=a.lr, gamma=a.gamma, device=dev, bonus=a.bonus)
 
     ck = f"{out}/ckpt"
     if a.resume and os.path.exists(f"{ck}/state.json"):
@@ -117,7 +122,15 @@ def main():
         fn = heuristic_action if a.warm == "heuristic" else random_action
         collect(env, buf, a.start, fn, seed0=a.seed * TRAIN_SEED_BASE + WARM_SEED_OFFSET, bonus=a.bonus)
         buf.save(f"{out}/warm_buffer.npz")
-        norm.fit(buf.o[:buf.size].reshape(-1, OBS_DIM)); norm.save(f"{out}/norm.npz")
+        if a.init_from:                        # keep the source normaliser: the weights expect it
+            agent.load(f"{a.init_from}/best.pt"); norm.load(f"{a.init_from}/norm.npz")
+            lp = f"{a.init_from}/lstm_best.pt"
+            if os.path.exists(lp):
+                pred.net.load_state_dict(torch.load(lp)); pred.ready = True
+            print(f"initialised from {a.init_from}")
+        else:
+            norm.fit(buf.o[:buf.size].reshape(-1, OBS_DIM))
+        norm.save(f"{out}/norm.npz")
         ep0, gstep, best = 0, 0, -1e9
         open(f"{out}/train_log.csv", "w").write("episode,gstep,train_ret,train_sla,eval_ret,eval_sla\n")
 

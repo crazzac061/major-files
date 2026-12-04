@@ -1,10 +1,25 @@
 import copy, numpy as np, torch, torch.nn as nn
 from ai.spec import N_GNB, OBS_DIM, ACT_DIM, GAMMA
 
-def mlp(i, o, h=256, n=3):
+ALPHA_MAX = 0.2   # cap on the entropy temperature (see SACCTDE.update)
+
+
+def tanh_log_jac(u):
+    """log(1 - tanh(u)^2), numerically stable (no epsilon, no saturation blow-up)."""
+    return 2.0 * (np.log(2.0) - u - torch.nn.functional.softplus(-2.0 * u))
+
+
+def mlp(i, o, h=256, n=3, ln=False):
     L, d = [], i
-    for _ in range(n): L += [nn.Linear(d, h), nn.ReLU()]; d = h
+    for _ in range(n): L += [nn.Linear(d, h)] + ([nn.LayerNorm(h)] if ln else []) + [nn.ReLU()]; d = h
     return nn.Sequential(*L, nn.Linear(d, o))
+
+
+def q_max(gamma, bonus=0.0):
+    """Largest discounted team return the reward can produce: per agent 3*sum_s w_s*log(1+c_s)
+    <= 3*log(2) (ai/reward.py), N_GNB agents, plus the optional SLA bonus. Used to clamp TD
+    targets (a cheap guard against critic over-estimation)."""
+    return (N_GNB * 3.0 * np.log(2.0) + max(0.0, bonus)) / (1.0 - gamma)
 
 class Actor(nn.Module):
     def __init__(self): super().__init__(); self.net = mlp(OBS_DIM, 2 * ACT_DIM)
@@ -13,20 +28,23 @@ class Actor(nn.Module):
         u = mu if deterministic else mu + std * torch.randn_like(mu)
         a = torch.tanh(u)
         logp = (-0.5 * ((u - mu) / std) ** 2 - ls - 0.5 * np.log(2 * np.pi)).sum(-1)
-        logp = logp - torch.log(1 - a.pow(2) + 1e-6).sum(-1)
+        logp = logp - tanh_log_jac(u).sum(-1)
         return a, logp
 
 class Critic(nn.Module):
     def __init__(self):
         super().__init__(); d = N_GNB * (OBS_DIM + ACT_DIM)
-        self.q1, self.q2 = mlp(d, 1), mlp(d, 1)
+        # LayerNorm: without it the joint critic extrapolated to unseen actions (warm-start data
+        # has constant power/RIS actions), Q diverged (~9000 vs a true max ~60) and SAC collapsed.
+        self.q1, self.q2 = mlp(d, 1, ln=True), mlp(d, 1, ln=True)
     def forward(self, o, a):
         x = torch.cat([o.flatten(1), a.flatten(1)], -1)
         return self.q1(x).squeeze(-1), self.q2(x).squeeze(-1)
 
 class SACCTDE:
-    def __init__(self, lr=3e-4, tau=0.005, gamma=GAMMA, device="cpu"):
+    def __init__(self, lr=3e-4, tau=0.005, gamma=GAMMA, device="cpu", bonus=0.0):
         self.dev, self.tau, self.gamma = device, tau, gamma
+        self.q_max = float(q_max(gamma, bonus))
         self.actors = nn.ModuleList([Actor() for _ in range(N_GNB)]).to(device)
         self.critic = Critic().to(device); self.critic_t = copy.deepcopy(self.critic)
         self.log_alpha = torch.zeros(N_GNB, requires_grad=True, device=device)
@@ -49,7 +67,7 @@ class SACCTDE:
         alpha = self.log_alpha.exp().detach()
         with torch.no_grad():
             a2, lp2 = self._all(o2)
-            q_t = torch.min(*self.critic_t(o2, a2))
+            q_t = torch.min(*self.critic_t(o2, a2)).clamp(max=self.q_max)
             y = r + self.gamma * (q_t - (alpha * lp2).sum(1))
         q1, q2 = self.critic(o, a)
         c_loss = ((q1 - y) ** 2).mean() + ((q2 - y) ** 2).mean()
@@ -67,6 +85,12 @@ class SACCTDE:
 
         al_loss = -(self.log_alpha * (lp.detach() + self.target_ent).mean(0)).sum()
         self.opt_al.zero_grad(); al_loss.backward(); self.opt_al.step()
+        # When the best action sits on the box edge (e.g. full tx power) the squashed density
+        # there is huge, the auto-tuner reads it as "too little entropy" and alpha runs away
+        # (seen: alpha ~4 after 20 mock episodes, the entropy term then dominated the reward and
+        # the policy collapsed). Cap alpha so the reward always dominates.
+        with torch.no_grad():
+            self.log_alpha.clamp_(max=float(np.log(ALPHA_MAX)))
 
         with torch.no_grad():
             for p, pt in zip(self.critic.parameters(), self.critic_t.parameters()):

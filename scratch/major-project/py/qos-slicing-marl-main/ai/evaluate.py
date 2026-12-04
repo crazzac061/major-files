@@ -15,6 +15,8 @@ def jain(x):
 
 
 def run_episode(env, policy, seed, w_a1=None, trace=False):
+    if hasattr(policy, "reset"):                  # stateful controllers (BwpManager)
+        policy.reset()
     obs, info0 = env.reset(seed=seed)
     env.set_w_a1(np.ones(3) / 3 if w_a1 is None else w_a1)
     sla, comp, ret, power, ho_steps = [], [], 0.0, [], []
