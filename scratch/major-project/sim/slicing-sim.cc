@@ -13,6 +13,8 @@
 //
 #include "handover-manager.h"
 #include "nr-mac-scheduler-wpf.h"
+#include "cqi-trace.h"
+#include "ris-model.h"
 #include "slice-control.h"
 #include "slice-gym-env.h"
 #include "slice-kpi-collector.h"
@@ -104,6 +106,12 @@ main(int argc, char* argv[])
                                       // area: uniform over the whole 500x500 m area (old)
     double cellRadius = 120.0;       // [m] disc radius for uePlacement=cell
     double phaseCycleS = 0.0;        // repeat the traffic phases every N s (0 = once; Non-RT: 50)
+    bool ris = false;                // Tier 2 RIS gain model (ris-model.h); off = no RIS effect
+    bool cqiTrace = false;           // CQI dataset: <prefix>-tb.csv, <prefix>-cqi-report.csv
+    double ueSpeedMin = 1.0;         // [m/s] random-waypoint speed range of the UEs
+    double ueSpeedMax = 5.0;
+    double chanUpdateMs = 0.0;       // 3GPP channel + LOS/NLOS refresh period (0 = ns-3 default: never)
+    double risMaxGainDb = 6.0;       // gain of a perfectly aligned panel
     // UE-side (DL receiver) RLC UM t-Reordering per slice. ns-3's LTE default is 100 ms: a single
     // lost HARQ block then holds every later uRLLC packet for up to 100 ms (p99 ~ 150-190 ms
     // even without contention). NR RLC UM has no reordering (TS 38.322, only t-Reassembly,
@@ -151,6 +159,12 @@ main(int argc, char* argv[])
     cmd.AddValue("hoPlExp", "Path-loss exponent of the RSRP proxy", hoPlExp);
     cmd.AddValue("trafficPhases", "Enable the 4-phase traffic schedule", trafficPhases);
     cmd.AddValue("phaseCycleS", "Repeat the traffic phases every N s (0 = play once)", phaseCycleS);
+    cmd.AddValue("ris", "Enable the RIS gain model (2 panels per gNB, beam = agent action)", ris);
+    cmd.AddValue("cqiTrace", "Write the CQI dataset (<prefix>-tb.csv, <prefix>-cqi-report.csv)", cqiTrace);
+    cmd.AddValue("ueSpeedMin", "Minimum UE speed [m/s]", ueSpeedMin);
+    cmd.AddValue("ueSpeedMax", "Maximum UE speed [m/s]", ueSpeedMax);
+    cmd.AddValue("chanUpdateMs", "3GPP channel/condition update period [ms] (0 = never)", chanUpdateMs);
+    cmd.AddValue("risMaxGainDb", "RIS gain of a perfectly aligned panel [dB]", risMaxGainDb);
     cmd.AddValue("loadScale", "Global traffic rate multiplier", loadScale);
     cmd.AddValue("urllcScale", "uRLLC rate multiplier (on top of loadScale)", urllcScale);
     cmd.AddValue("embbScale", "eMBB rate multiplier (on top of loadScale)", embbScale);
@@ -213,6 +227,15 @@ main(int argc, char* argv[])
     // ==========================================
     // Node creation
     // ==========================================
+    NS_ABORT_MSG_IF(ueSpeedMin < 0.0 || ueSpeedMax < ueSpeedMin, "bad --ueSpeedMin/--ueSpeedMax");
+    const std::string speedRv = "ns3::UniformRandomVariable[Min=" + std::to_string(ueSpeedMin) +
+                                "|Max=" + std::to_string(std::max(ueSpeedMax, ueSpeedMin + 1e-3)) + "]";
+    if (chanUpdateMs > 0.0)
+    {
+        Config::SetDefault("ns3::ThreeGppChannelModel::UpdatePeriod", TimeValue(MilliSeconds(chanUpdateMs)));
+        Config::SetDefault("ns3::ThreeGppChannelConditionModel::UpdatePeriod", TimeValue(MilliSeconds(chanUpdateMs)));
+    }
+
     NodeContainer gnbNodes;
     gnbNodes.Create(nGnb);
     NodeContainer ueNodes;
@@ -247,7 +270,7 @@ main(int argc, char* argv[])
         MobilityHelper ueMobility;
         ueMobility.SetMobilityModel("ns3::RandomWaypointMobilityModel",
                                     "Speed",
-                                    StringValue("ns3::UniformRandomVariable[Min=1.0|Max=5.0]"),
+                                    StringValue(speedRv),
                                     "Pause",
                                     StringValue("ns3::UniformRandomVariable[Min=1.0|Max=5.0]"),
                                     "PositionAllocator",
@@ -277,7 +300,7 @@ main(int argc, char* argv[])
             MobilityHelper ueMobility;
             ueMobility.SetMobilityModel("ns3::RandomWaypointMobilityModel",
                                         "Speed",
-                                        StringValue("ns3::UniformRandomVariable[Min=1.0|Max=5.0]"),
+                                        StringValue(speedRv),
                                         "Pause",
                                         StringValue("ns3::UniformRandomVariable[Min=1.0|Max=5.0]"),
                                         "PositionAllocator",
@@ -507,6 +530,27 @@ main(int argc, char* argv[])
         phases->SetAttack(attackTime, attackFrac, attackMult, nUe);
     }
 
+    // CQI prediction dataset (--cqiTrace)
+    std::unique_ptr<CqiTraceCollector> cqiCollector;
+    if (cqiTrace)
+    {
+        cqiCollector = std::make_unique<CqiTraceCollector>(prefix, ueNodes);
+        cqiCollector->Connect();
+        std::cout << "[CQI] tracing transport blocks + CQI reports to " << prefix << "-tb.csv / -cqi-report.csv\n";
+    }
+
+    // RIS gain model (Tier 2, --ris): beams come from the agent (or stay mid-codebook without one)
+    std::unique_ptr<RisModel> risModel;
+    if (ris)
+    {
+        HandoverManager* hoPtr = ho.get();
+        risModel = std::make_unique<RisModel>(gnbNodes, ueNodes, ctl.get(),
+                                              [hoPtr](uint32_t u) { return hoPtr->ServingGnb(u); },
+                                              16, risMaxGainDb);
+        std::cout << "[RIS] " << RisModel::kRis << " panels per gNB, max gain " << risMaxGainDb << " dB\n";
+    }
+    RisModel* risPtr = risModel.get();
+
     // ns3-gym bridge (Tier 1): the agent acts at the end of every KPI window
     Ptr<SliceGymEnv> gymEnv;
     if (gym)
@@ -516,6 +560,12 @@ main(int argc, char* argv[])
         TrafficPhaseController* ph = phases.get();
         gymEnv->SetInfoFn(
             [ph]() { return std::string("attack=") + (ph->AttackActive() ? "1" : "0"); });
+        if (risPtr)
+        {
+            gymEnv->SetRisGainFn([risPtr](uint32_t g, uint32_t r, uint32_t) { return risPtr->GainDb(g, r); });
+            gymEnv->SetRisHooks([risPtr](uint32_t g, uint32_t r, uint32_t b) { risPtr->SetBeam(g, r, b); },
+                                [risPtr]() { risPtr->Update(); });
+        }
         std::cout << "[GYM] port " << openGymPort << ", " << nWindows << " states per episode\n";
     }
     kpi->SetPhaseFn([&phases]() { return phases->CurrentPhase(); });
@@ -682,7 +732,11 @@ main(int argc, char* argv[])
         });
     }
 
-    kpi->SetStepCallback([printEvery, nGnb, gymEnv](const StepKpi& r) {
+    kpi->SetStepCallback([printEvery, nGnb, gymEnv, risPtr](const StepKpi& r) {
+        if (risPtr)
+        {
+            risPtr->Update(); // UEs moved: refresh gains before they are observed
+        }
         if (printEvery > 0 && r.step % printEvery == 0)
         {
             std::cout << "[STEP " << r.step << "] t=" << r.t << "s phase=" << r.phase;

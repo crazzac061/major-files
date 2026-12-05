@@ -5,8 +5,8 @@ from ai.reward import reward
 
 class SliceEnv:
     """3 agents stepped together. obs (3, OBS_DIM); action01 (3, ACT_DIM) in [0,1]."""
-    def __init__(self, backend, predictor=None, steps=EPISODE_STEPS):
-        self.backend, self.predictor, self.max_steps = backend, predictor, steps
+    def __init__(self, backend, predictor=None, steps=EPISODE_STEPS, kappa=0.0):
+        self.backend, self.predictor, self.max_steps, self.kappa = backend, predictor, steps, kappa
         self.w_a1 = np.ones(3) / 3
 
     def set_w_a1(self, w): self.w_a1 = np.asarray(w, dtype=np.float32)
@@ -24,7 +24,7 @@ class SliceEnv:
         self.t += 1
         k6 = raw["kpi"][:, TPUT_DELAY_IDX]
         self.hist.append(k6); self.last_k6, self.raw = k6, raw
-        r, c = reward(raw["kpi"], self.w_a1, raw["p_energy"])
+        r, c = reward(raw["kpi"], self.w_a1, raw["p_energy"], kappa=self.kappa)
         info.update(c=c, kpi=raw["kpi"], ho=raw["ho"])
         return self._obs(raw), r, False, self.t >= self.max_steps, info
 

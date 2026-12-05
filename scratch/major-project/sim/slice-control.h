@@ -61,7 +61,8 @@ class SliceControl
           m_budget(ClampBudget(shareBudget)),
           m_w(gnbDevs.GetN(), {{1.0 / 3, 1.0 / 3, 1.0 / 3}}),
           m_share(gnbDevs.GetN(), {{1.0, 1.0, 1.0}}),
-          m_p(gnbDevs.GetN(), 1.0)
+          m_p(gnbDevs.GetN(), 1.0),
+          m_risDb(gnbDevs.GetN(), 0.0)
     {
     }
 
@@ -194,13 +195,23 @@ class SliceControl
         NS_ABORT_MSG_IF(gnb >= m_gnb.GetN(), "SetTxPowerFraction: bad gNB index");
         p = std::isfinite(p) ? std::min(1.0, std::max(0.0, p)) : 1.0;
         const double dbm = m_pMin + p * (m_pMax - m_pMin);
-        for (uint32_t s = 0; s < NUM_SLICES; ++s)
-        {
-            m_nr->GetGnbPhy(m_gnb.Get(gnb), s)->SetAttribute("TxPower", DoubleValue(dbm));
-        }
         m_p[gnb] = p;
+        ApplyPhyPower(gnb);
         PublishControl(gnb);
         return dbm;
+    }
+
+    /// RIS model (ris-model.h): effective SNR gain of the gNB's served UEs, applied as an EIRP
+    /// offset on its PHYs. The energy accounting keeps using the real power fraction p.
+    void SetRisBoostDb(uint32_t gnb, double db)
+    {
+        m_risDb.at(gnb) = std::isfinite(db) ? std::max(0.0, db) : 0.0;
+        ApplyPhyPower(gnb);
+    }
+
+    double GetRisBoostDb(uint32_t gnb) const
+    {
+        return m_risDb.at(gnb);
     }
 
     const std::array<double, NUM_SLICES>& GetWeights(uint32_t gnb) const
@@ -220,6 +231,15 @@ class SliceControl
     }
 
   private:
+    void ApplyPhyPower(uint32_t gnb)
+    {
+        const double dbm = m_pMin + m_p[gnb] * (m_pMax - m_pMin) + m_risDb[gnb];
+        for (uint32_t s = 0; s < NUM_SLICES; ++s)
+        {
+            m_nr->GetGnbPhy(m_gnb.Get(gnb), s)->SetAttribute("TxPower", DoubleValue(dbm));
+        }
+    }
+
     static double ClampBudget(double b)
     {
         if (!std::isfinite(b))
@@ -245,6 +265,7 @@ class SliceControl
     std::vector<std::array<double, NUM_SLICES>> m_w;
     std::vector<std::array<double, NUM_SLICES>> m_share;
     std::vector<double> m_p;
+    std::vector<double> m_risDb;
 };
 
 } // namespace slicing

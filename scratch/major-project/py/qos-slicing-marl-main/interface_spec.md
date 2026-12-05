@@ -28,7 +28,7 @@ eMBB 300 ms (5QI 9 PDB), mMTC 60 ms. Raw values (Mbps, ms) stay in the `*-step-k
 |----------|--------------------------------------------------------------------------------|
 | khat     | LSTM forecast (2 steps ahead) of the 6 tput/delay entries; = current k until trained |
 | w_A1     | Non-RT intent weights (uRLLC, eMBB, mMTC), same for every gNB, sum 1            |
-| g_RIS    | RIS gain per panel; 0 in ns-3 until a RIS model is installed (`SetRisGainFn`)   |
+| g_RIS    | RIS gain per panel in dB (0..6); ns-3: 0 unless `--ris=1` (sim/ris-model.h)    |
 | p_energy | LINEAR tx power relative to max: 10^((P_dBm - 43)/10), P_dBm = 30 + 13 p_tx; 1.0 at full power |
 | ho       | 1 if a handover (or, in detect-only mode, an A3 candidate) happened in the window |
 

@@ -40,14 +40,18 @@ def make_backend(a, tag):
                       sim_bin=a.sim_bin, timeout_s=a.ns3_timeout, keep_logs=True)
 
 
-def collect(env, buf, n, fn, seed0, bonus=0.0):
+def collect(env, buf, n, fn, seed0, bonus=0.0, wa1_alpha=None):
+    """Warm-start buffer. With wa1_alpha the intent is re-drawn every NONRT_EVERY steps, as in training,
+    so the normaliser and the critic see varied w_A1 from the start."""
     ep = 0
     while buf.size < n:
         if hasattr(fn, "reset"):
             fn.reset()
         obs, _ = env.reset(seed=seed0 + ep); ep += 1
         env.set_w_a1(np.ones(3) / 3)
-        for _ in range(EPISODE_STEPS):
+        for t in range(EPISODE_STEPS):
+            if wa1_alpha and t % NONRT_EVERY == 0:
+                env.set_w_a1(np.random.dirichlet([wa1_alpha] * 3))
             a01 = fn(obs); obs2, r, _, tr, inf = env.step(a01)
             buf.add(obs, a01 * 2 - 1, r.sum() * REWARD_SCALE + bonus * float(sla_met(inf["c"])), obs2)
             obs = obs2
@@ -85,6 +89,9 @@ def main():
     p.add_argument("--warm", choices=["heuristic", "random"], default="heuristic")
     p.add_argument("--start", type=int, default=5000, help="warm-start transitions (heuristic/random)")
     p.add_argument("--randomize-wa1", action="store_true")
+    p.add_argument("--wa1-alpha", type=float, default=4.0,
+                   help="Dirichlet concentration of the random intents (1 = uniform over the simplex)")
+    p.add_argument("--kappa", type=float, default=0.0, help="intent-weighted shortfall penalty (ai/reward.py)")
     p.add_argument("--backend", choices=["mock", "ns3"], default="mock")
     p.add_argument("--sim-args", default="", help='extra slicing-sim options, e.g. "--embbScale=0.6"')
     p.add_argument("--sim-bin", default=None, help="slicing-sim program (default: build/ ...)")
@@ -108,8 +115,8 @@ def main():
     dev = "cuda" if torch.cuda.is_available() else "cpu"
 
     pred = TrafficPredictor()
-    env = SliceEnv(make_backend(a, "train"), predictor=pred)
-    env_ev = SliceEnv(make_backend(a, "eval"), predictor=pred)
+    env = SliceEnv(make_backend(a, "train"), predictor=pred, kappa=a.kappa)
+    env_ev = SliceEnv(make_backend(a, "eval"), predictor=pred, kappa=a.kappa)
     buf, norm = Replay(), RunningNorm(OBS_DIM)
     agent = make_agent(a.algo, lr=a.lr, gamma=a.gamma, device=dev, bonus=a.bonus)
 
@@ -120,7 +127,8 @@ def main():
         print(f"resumed at episode {ep0} (gstep {gstep}, best {best:.1f})")
     else:
         fn = heuristic_action if a.warm == "heuristic" else random_action
-        collect(env, buf, a.start, fn, seed0=a.seed * TRAIN_SEED_BASE + WARM_SEED_OFFSET, bonus=a.bonus)
+        collect(env, buf, a.start, fn, seed0=a.seed * TRAIN_SEED_BASE + WARM_SEED_OFFSET, bonus=a.bonus,
+                wa1_alpha=a.wa1_alpha if a.randomize_wa1 else None)
         buf.save(f"{out}/warm_buffer.npz")
         if a.init_from:                        # keep the source normaliser: the weights expect it
             agent.load(f"{a.init_from}/best.pt"); norm.load(f"{a.init_from}/norm.npz")
@@ -141,7 +149,7 @@ def main():
             env.set_w_a1(np.ones(3) / 3); seq, ret, sla = [], 0.0, []
             for t in range(EPISODE_STEPS):
                 if a.randomize_wa1 and t % NONRT_EVERY == 0:
-                    env.set_w_a1(np.random.dirichlet([4, 4, 4]))
+                    env.set_w_a1(np.random.dirichlet([a.wa1_alpha] * 3))
                 act = agent.act(norm(obs))
                 obs2, r, _, trunc, info = env.step((act + 1) / 2)
                 buf.add(obs, act, r.sum() * REWARD_SCALE + a.bonus * float(sla_met(info["c"])), obs2)
@@ -176,6 +184,8 @@ def main():
                 if ev_ret > best:
                     best = ev_ret; agent.save(f"{out}/best.pt")
                     torch.save(pred.net.state_dict(), f"{out}/lstm_best.pt")
+            # checkpoint at every evaluation; on ns-3 after every episode too (one episode ~ 1 h of work)
+            if a.backend == "ns3" or not np.isnan(ev_ret):
                 save_ckpt(ck, agent, buf, norm, pred, {"episode": ep + 1, "gstep": gstep, "best": best})
             log.write(f"{ep+1},{gstep},{ret:.4f},{np.mean(sla):.4f},{ev_ret:.4f},{ev_sla:.4f}\n"); log.flush()
     finally:

@@ -12,10 +12,15 @@ def slice_scores(kpi):
     s_x = np.where(drop <= DROP_TOL, 1.0, np.maximum(0.0, 1 - drop * 10))
     return (s_t + s_d + s_p + s_x) / 4.0
 
-def reward(kpi, w_a1, p_energy, lam_e=0.1):
-    """kpi (3,12), w_a1 (3,) summing to 1, p_energy (3,) -> per-agent reward (3,), c (3,3)."""
+def reward(kpi, w_a1, p_energy, lam_e=0.1, kappa=0.0):
+    """kpi (3,12), w_a1 (3,) summing to 1, p_energy (3,) -> per-agent reward (3,), c (3,3).
+
+    kappa > 0 adds an intent-weighted shortfall penalty -kappa * sum_s 3 w_s (1 - c_s). log1p(c) is
+    nearly flat for c in [0.8, 1], so with kappa = 0 the gradient between slices hardly depends on
+    w_A1 and the agent learns to ignore the Non-RT intent; the linear term makes a shortfall on a
+    heavily weighted slice clearly more costly (kappa = 0 reproduces the original reward)."""
     c = slice_scores(kpi)
-    r = (3.0 * w_a1[None, :] * np.log1p(c)).sum(1) - lam_e * p_energy
+    r = (3.0 * w_a1[None, :] * (np.log1p(c) - kappa * (1.0 - c))).sum(1) - lam_e * p_energy
     return r.astype(np.float32), c
 
 def sla_met(c):
