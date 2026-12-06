@@ -13,6 +13,7 @@
 //
 #include "handover-manager.h"
 #include "nr-mac-scheduler-wpf.h"
+#include "cqi-predictor.h"
 #include "cqi-trace.h"
 #include "ris-model.h"
 #include "slice-control.h"
@@ -32,6 +33,7 @@
 #include "ns3/point-to-point-module.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <array>
 #include <fstream>
 #include <iomanip>
@@ -107,6 +109,10 @@ main(int argc, char* argv[])
     double cellRadius = 120.0;       // [m] disc radius for uePlacement=cell
     double phaseCycleS = 0.0;        // repeat the traffic phases every N s (0 = once; Non-RT: 50)
     bool ris = false;                // Tier 2 RIS gain model (ris-model.h); off = no RIS effect
+    bool cqiPred = false;            // CQI prediction in the gNB scheduler (sim/cqi-predictor.h)
+    std::string cqiModel;            // model.txt of ai.cqi.train_cqi --features gnb (or env CQI_MODEL)
+    double cqiMargin = 0.0;          // CQI used = round(prediction - margin)
+    uint32_t cqiHorizon = 0;         // model output index (0 = 5 ms ahead)
     bool cqiTrace = false;           // CQI dataset: <prefix>-tb.csv, <prefix>-cqi-report.csv
     double ueSpeedMin = 1.0;         // [m/s] random-waypoint speed range of the UEs
     double ueSpeedMax = 5.0;
@@ -160,6 +166,10 @@ main(int argc, char* argv[])
     cmd.AddValue("trafficPhases", "Enable the 4-phase traffic schedule", trafficPhases);
     cmd.AddValue("phaseCycleS", "Repeat the traffic phases every N s (0 = play once)", phaseCycleS);
     cmd.AddValue("ris", "Enable the RIS gain model (2 panels per gNB, beam = agent action)", ris);
+    cmd.AddValue("cqiPred", "Replace reported DL CQI by the LSTM prediction (needs cqiModel or env CQI_MODEL)", cqiPred);
+    cmd.AddValue("cqiModel", "CQI model.txt (no spaces; else use env CQI_MODEL)", cqiModel);
+    cmd.AddValue("cqiMargin", "Back-off subtracted from the predicted CQI", cqiMargin);
+    cmd.AddValue("cqiHorizon", "Prediction horizon index of the model (0 = first)", cqiHorizon);
     cmd.AddValue("cqiTrace", "Write the CQI dataset (<prefix>-tb.csv, <prefix>-cqi-report.csv)", cqiTrace);
     cmd.AddValue("ueSpeedMin", "Minimum UE speed [m/s]", ueSpeedMin);
     cmd.AddValue("ueSpeedMax", "Maximum UE speed [m/s]", ueSpeedMax);
@@ -539,6 +549,24 @@ main(int argc, char* argv[])
         std::cout << "[CQI] tracing transport blocks + CQI reports to " << prefix << "-tb.csv / -cqi-report.csv\n";
     }
 
+    // CQI prediction in the scheduler (--cqiPred)
+    std::unique_ptr<CqiPredictor> cqiPredictor;
+    if (cqiPred)
+    {
+        if (cqiModel.empty() && std::getenv("CQI_MODEL"))
+        {
+            cqiModel = std::getenv("CQI_MODEL");
+        }
+        NS_ABORT_MSG_IF(cqiModel.empty(), "--cqiPred needs --cqiModel or env CQI_MODEL");
+        HandoverManager* hoP = ho.get();
+        cqiPredictor = std::make_unique<CqiPredictor>(cqiModel, ueNetDev,
+                                                      [hoP](uint32_t u) { return hoP->ServingGnb(u); },
+                                                      5.0, 20, int(cqiHorizon), cqiMargin);
+        cqiPredictor->Install(enbNetDev, 3);
+        std::cout << "[CQI-PRED] model " << cqiModel << ", horizon index " << cqiHorizon << ", margin "
+                  << cqiMargin << "\n";
+    }
+
     // RIS gain model (Tier 2, --ris): beams come from the agent (or stay mid-codebook without one)
     std::unique_ptr<RisModel> risModel;
     if (ris)
@@ -831,6 +859,10 @@ main(int argc, char* argv[])
         }
     }
 
+    if (cqiPredictor)
+    {
+        cqiPredictor->PrintStats(std::cout);
+    }
     Simulator::Destroy();
     return 0;
 }

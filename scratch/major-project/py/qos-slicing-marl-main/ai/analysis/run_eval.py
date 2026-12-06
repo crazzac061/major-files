@@ -12,6 +12,7 @@ Output (<out>/): episodes.csv (one row per controller x model x seed), summary.c
 per controller over models), convergence.csv (learned controllers), traces/*.npz.
 """
 import argparse
+import json
 import os
 import shlex
 from concurrent.futures import ProcessPoolExecutor, as_completed
@@ -81,7 +82,14 @@ def job(a, ctrl, model_dir, seed):
     os.makedirs(f"{a.out}/traces", exist_ok=True)
     np.savez_compressed(f"{a.out}/traces/{tag}_s{seed}.npz",
                         **{k: v for k, v in tr.items() if isinstance(v, np.ndarray)})
+    # per-episode result: a re-run of the same command skips this episode (resume after a crash)
+    json.dump(row, open(f"{a.out}/traces/{tag}_s{seed}.json", "w"), default=float)
     return row
+
+
+def done_row(a, ctrl, model_dir, seed):
+    f = Path(a.out, "traces", f"{ctrl}_m{Path(model_dir).name if model_dir else 'none'}_s{seed}.json")
+    return json.load(open(f)) if f.exists() else None
 
 
 def main():
@@ -115,7 +123,10 @@ def main():
             raise SystemExit(f"unknown controller {c}")
     print(f"{len(tasks)} episodes on {a.backend}, {a.jobs} parallel")
 
-    rows = []
+    rows = [r for t in tasks if (r := done_row(a, *t)) is not None]
+    if rows:
+        print(f"resuming: {len(rows)} episodes already done")
+    tasks = [t for t in tasks if done_row(a, *t) is None]
     if a.jobs > 1:
         with ProcessPoolExecutor(a.jobs) as ex:
             fut = {ex.submit(job, a, *t): t for t in tasks}

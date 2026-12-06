@@ -71,7 +71,7 @@ def make_env(a, pr):
                     predictor=pr, steps=steps)
 
 
-def run_ep(env, ag, nm, seed, ndec, policy=None, fixed=None, det=False):
+def run_ep(env, ag, nm, seed, ndec, policy=None, fixed=None, det=False, sla_w=0.0):
     obs, _ = env.reset(seed=seed)
     hist = [np.zeros(FEAT, np.float32)] * WIN
     X, Z, LP, V, R, sc, sf, W = [], [], [], [], [], [], [], []
@@ -92,8 +92,8 @@ def run_ep(env, ag, nm, seed, ndec, policy=None, fixed=None, det=False):
             obs, _, _, _, info = env.step((ag.act(nm(obs), det=True) + 1) / 2)
             kp.append(info["kpi"]); cs.append(info["c"])
         cs = np.array(cs)                                    # (100, 3 gNB, 3 slice)
-        R.append(float(cs.mean())); sc.append(cs.mean((0, 1)))
-        sf.append(float(np.mean([sla_met(c) for c in cs])))
+        f_sla = float(np.mean([sla_met(c) for c in cs]))
+        R.append(float(cs.mean()) + sla_w * f_sla); sc.append(cs.mean((0, 1))); sf.append(f_sla)
         hist.append(window_features(np.array(kp)))
     fin = getattr(env.backend, "finish_episode", None)
     if fin:
@@ -102,7 +102,7 @@ def run_ep(env, ag, nm, seed, ndec, policy=None, fixed=None, det=False):
     if policy is not None and fixed is None and not det:
         with torch.no_grad():
             last_v = float(policy(torch.tensor(np.array(hist[-WIN:]))[None])[2][0])
-    return dict(mean_c=float(np.mean(R)), sla=float(np.mean(sf)), slice_c=np.mean(sc, 0),
+    return dict(mean_c=float(np.mean(sc)), sla=float(np.mean(sf)), slice_c=np.mean(sc, 0),
                 w=np.array(W), X=X, Z=Z, LP=LP, V=V, R=R, last_v=last_v)
 
 
@@ -126,6 +126,8 @@ def main():
     p.add_argument("--lr", type=float, default=1e-4); p.add_argument("--seed", type=int, default=0)
     p.add_argument("--policy", default=None, help="trained policy.pt (eval mode, or --init)")
     p.add_argument("--init", action="store_true", help="train mode: start from --policy")
+    p.add_argument("--sla-weight", type=float, default=0.0,
+                   help="Non-RT reward per decision = mean compliance + w * fraction of SLA-met steps")
     p.add_argument("--out", default="runs/nonrt")
     a = p.parse_args()
     torch.set_num_threads(2); torch.manual_seed(a.seed); np.random.seed(a.seed)
@@ -166,7 +168,7 @@ def main():
     for it in range(1, a.iters + 1):
         t0 = time.time(); X, Z, LP, ADV, RET, tc, ts = [], [], [], [], [], [], []
         for i in range(a.eps):
-            e = run_ep(env, ag, nm, 1_000_000 + it * 100 + i, a.ndec, policy=pol)
+            e = run_ep(env, ag, nm, 1_000_000 + it * 100 + i, a.ndec, policy=pol, sla_w=a.sla_weight)
             adv, ret = gae(e["R"], e["V"], e["last_v"])
             X += e["X"]; Z += e["Z"]; LP += e["LP"]; ADV += list(adv); RET += list(ret)
             tc.append(e["mean_c"]); ts.append(e["sla"])
@@ -179,8 +181,9 @@ def main():
             F = summary([run_ep(env, ag, nm, sd, a.ndec, fixed=EQUAL) for sd in ev_seeds])
             row.update(eval_mean_c=P["mean_c"], eval_sla=P["sla"], fixed_mean_c=F["mean_c"], fixed_sla=F["sla"])
             torch.save(pol.state_dict(), f"{a.out}/policy_last.pt")
-            if row["eval_mean_c"] > best:
-                best = row["eval_mean_c"]; torch.save(pol.state_dict(), f"{a.out}/policy.pt")
+            score = P["mean_c"] + a.sla_weight * P["sla"]
+            if score > best:
+                best = score; torch.save(pol.state_dict(), f"{a.out}/policy.pt")
         log.append(row); print(row, flush=True)
         json.dump(log, open(f"{a.out}/log.json", "w"), indent=1)
     if hasattr(env.backend, "close"):
