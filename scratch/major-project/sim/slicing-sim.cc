@@ -108,6 +108,7 @@ main(int argc, char* argv[])
                                       // area: uniform over the whole 500x500 m area (old)
     double cellRadius = 120.0;       // [m] disc radius for uePlacement=cell
     double phaseCycleS = 0.0;        // repeat the traffic phases every N s (0 = once; Non-RT: 50)
+    std::string phaseSpec;           // custom phase table "start:urllcMs:embbMbps:mmtcMs/..." (empty = Table 5.3)
     bool ris = false;                // Tier 2 RIS gain model (ris-model.h); off = no RIS effect
     bool cqiPred = false;            // CQI prediction in the gNB scheduler (sim/cqi-predictor.h)
     std::string cqiModel;            // model.txt of ai.cqi.train_cqi --features gnb (or env CQI_MODEL)
@@ -130,6 +131,12 @@ main(int argc, char* argv[])
     // 5G-LENA uses 10 % everywhere; every uRLLC HARQ retransmission costs > 1 ms, so the p99
     // delay cannot meet 1 ms at 10 % BLER. eMBB and mMTC keep 10 %.
     double urllcBler = 0.01;
+    // --- standards-alignment options (defaults = the original behaviour) ---
+    bool fixTxBytes = false;        // count the 12 B SeqTs header in the offered load (tput KPI fix)
+    std::string dlErrorModel;       // e.g. ns3::NrEesmIrT2 (256-QAM, NR MCS table 2); empty = LTE MI model
+    uint32_t urllcN1 = 2;           // uRLLC BWP: PDSCH -> HARQ-ACK delay [slots] (5G-LENA default 2)
+    uint32_t urllcN2 = 2;           // uRLLC BWP: PDCCH -> PUSCH delay [slots]
+    double tbDecodeUs = 100.0;      // TB decode latency at gNB and UE, uRLLC BWP [us] (default 100)
     double attackTime = -1.0;        // [s, episode-relative] adversarial mMTC injection (<0 off)
     double attackFrac = 0.5;         // fraction of UEs whose mMTC flow misbehaves
     double attackMult = 100.0;       // rate multiplier of the misbehaving mMTC flows
@@ -165,6 +172,9 @@ main(int argc, char* argv[])
     cmd.AddValue("hoPlExp", "Path-loss exponent of the RSRP proxy", hoPlExp);
     cmd.AddValue("trafficPhases", "Enable the 4-phase traffic schedule", trafficPhases);
     cmd.AddValue("phaseCycleS", "Repeat the traffic phases every N s (0 = play once)", phaseCycleS);
+    cmd.AddValue("phaseSpec",
+                 "Custom phase table start:urllcIntervalMs:embbMbps:mmtcIntervalMs, phases separated by '/'",
+                 phaseSpec);
     cmd.AddValue("ris", "Enable the RIS gain model (2 panels per gNB, beam = agent action)", ris);
     cmd.AddValue("cqiPred", "Replace reported DL CQI by the LSTM prediction (needs cqiModel or env CQI_MODEL)", cqiPred);
     cmd.AddValue("cqiModel", "CQI model.txt (no spaces; else use env CQI_MODEL)", cqiModel);
@@ -194,6 +204,11 @@ main(int argc, char* argv[])
     cmd.AddValue("rlcReorderEmbbMs", "UE RLC UM t-Reordering for eMBB [ms] (<=0: ns-3 default)", rlcReorderEmbbMs);
     cmd.AddValue("rlcReorderMmtcMs", "UE RLC UM t-Reordering for mMTC [ms] (<=0: ns-3 default)", rlcReorderMmtcMs);
     cmd.AddValue("urllcBler", "DL BLER target of the uRLLC BWP link adaptation (5G-LENA: 0.1)", urllcBler);
+    cmd.AddValue("fixTxBytes", "Count the 12 B SeqTs header in the offered load (fixes tputNorm > 1)", fixTxBytes);
+    cmd.AddValue("dlErrorModel", "DL error model TypeId, e.g. ns3::NrEesmIrT2 (256-QAM); empty = default", dlErrorModel);
+    cmd.AddValue("urllcN1", "uRLLC BWP N1 delay (PDSCH -> HARQ-ACK) [slots]", urllcN1);
+    cmd.AddValue("urllcN2", "uRLLC BWP N2 delay (PDCCH -> PUSCH) [slots]", urllcN2);
+    cmd.AddValue("tbDecodeUs", "TB decode latency on the uRLLC BWP, gNB and UE [us]", tbDecodeUs);
     cmd.AddValue("slaUrllcMs", "uRLLC p99 delay budget [ms]", slaUrllcMs);
     cmd.AddValue("slaEmbbMs", "eMBB p99 delay budget [ms]", slaEmbbMs);
     cmd.AddValue("slaMmtcMs", "mMTC p99 delay budget [ms]", slaMmtcMs);
@@ -421,6 +436,10 @@ main(int argc, char* argv[])
     // arrives and the slice is starved forever (seen as rx = 0 for uRLLC/mMTC on busy gNBs).
     // A higher starting MCS makes the first TBs large enough; link adaptation takes over after.
     nrHelper->SetSchedulerAttribute("StartingMcsDl", UintegerValue(startMcsDl));
+    if (!dlErrorModel.empty())
+    {
+        nrHelper->SetDlErrorModel(dlErrorModel); // AMC + UE PHY (AmcModel stays ErrorModel-based)
+    }
 
     // ==========================================
     // Install devices
@@ -438,6 +457,14 @@ main(int argc, char* argv[])
         {
             nrHelper->GetGnbPhy(dev, b)->SetAttribute("Numerology", UintegerValue(numerology[b]));
             nrHelper->GetGnbPhy(dev, b)->SetAttribute("TxPower", DoubleValue(txPower));
+            if (b == 0)
+            {
+                // must precede "Pattern": the K1/K2 tables are generated when the pattern is set
+                nrHelper->GetGnbPhy(dev, b)->SetAttribute("N1Delay", UintegerValue(urllcN1));
+                nrHelper->GetGnbPhy(dev, b)->SetAttribute("N2Delay", UintegerValue(urllcN2));
+                nrHelper->GetGnbPhy(dev, b)->SetAttribute("TbDecodeLatency",
+                                                          TimeValue(MicroSeconds(tbDecodeUs)));
+            }
             nrHelper->GetGnbPhy(dev, b)->SetAttribute("Pattern", StringValue(pattern));
         }
         // uRLLC BWP (index 0): lower BLER target -> more robust MCS, fewer HARQ retransmissions.
@@ -449,6 +476,7 @@ main(int argc, char* argv[])
     }
     for (auto it = ueNetDev.Begin(); it != ueNetDev.End(); ++it)
     {
+        nrHelper->GetUePhy(*it, 0)->SetAttribute("TbDecodeLatency", TimeValue(MicroSeconds(tbDecodeUs)));
         DynamicCast<NrUeNetDevice>(*it)->UpdateConfig();
     }
 
@@ -485,6 +513,7 @@ main(int argc, char* argv[])
         SlaTargets sla;
         sla.delayBudgetMs = {{slaUrllcMs, slaEmbbMs, slaMmtcMs}};
         kpi->SetSlaTargets(sla);
+        kpi->SetTxHeaderBytes(fixTxBytes ? 12 : 0);
     }
 
     // (1a) handover: traces on the RRC objects (must be after attach so the RRCs exist)
@@ -525,7 +554,9 @@ main(int argc, char* argv[])
     const uint32_t mmtcBytes = 64;
 
     // (1c) phase controller (needs the payload size of the eMBB flow)
-    std::vector<TrafficPhase> phaseTable = TrafficPhaseController::DefaultPhases();
+    std::vector<TrafficPhase> phaseTable = phaseSpec.empty()
+                                               ? TrafficPhaseController::DefaultPhases()
+                                               : TrafficPhaseController::ParseSpec(phaseSpec);
     if (!trafficPhases)
     {
         phaseTable.resize(1); // constant baseline

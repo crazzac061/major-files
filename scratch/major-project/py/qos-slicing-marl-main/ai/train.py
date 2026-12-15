@@ -34,7 +34,7 @@ TRAIN_SEED_BASE, WARM_SEED_OFFSET, EVAL_SEED_BASE = 100_000, 50_000, 9_000_000
 
 def make_backend(a, tag):
     if a.backend == "mock":
-        return MockBackend()
+        return MockBackend(traffic=a.traffic if tag == "train" else (a.eval_traffic or a.traffic))
     from ai.envs.ns3_backend import Ns3Backend
     return Ns3Backend(sim_args=shlex.split(a.sim_args), out_dir=f"{a.run_dir}/ns3/{tag}",
                       sim_bin=a.sim_bin, timeout_s=a.ns3_timeout, keep_logs=True)
@@ -86,13 +86,21 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--algo", choices=ALGOS, default="sac_ctde")
     p.add_argument("--seed", type=int, default=0); p.add_argument("--episodes", type=int, default=100)
-    p.add_argument("--warm", choices=["heuristic", "random"], default="heuristic")
+    p.add_argument("--warm", choices=["heuristic", "random", "mixed"], default="heuristic",
+                   help="warm-start data: heuristic actions, uniform random actions, or half of each")
+    p.add_argument("--bc-steps", type=int, default=0,
+                   help="sac_ctde: behaviour-cloning steps of the actors on the heuristic warm-start data")
+    p.add_argument("--critic-warmup", type=int, default=0,
+                   help="sac_ctde: critic-only updates after behaviour cloning, before RL starts")
     p.add_argument("--start", type=int, default=5000, help="warm-start transitions (heuristic/random)")
     p.add_argument("--randomize-wa1", action="store_true")
     p.add_argument("--wa1-alpha", type=float, default=4.0,
                    help="Dirichlet concentration of the random intents (1 = uniform over the simplex)")
     p.add_argument("--kappa", type=float, default=0.0, help="intent-weighted shortfall penalty (ai/reward.py)")
     p.add_argument("--backend", choices=["mock", "ns3"], default="mock")
+    p.add_argument("--traffic", default="default",
+                   help="mock traffic profile (ai/envs/traffic_scenarios.py): default | random (domain randomisation)")
+    p.add_argument("--eval-traffic", default=None, help="profile of the checkpoint-selection episodes (default: --traffic)")
     p.add_argument("--sim-args", default="", help='extra slicing-sim options, e.g. "--embbScale=0.6"')
     p.add_argument("--sim-bin", default=None, help="slicing-sim program (default: build/ ...)")
     p.add_argument("--ns3-timeout", type=float, default=900, help="s without a message from ns-3")
@@ -126,9 +134,16 @@ def main():
         ep0, gstep, best = st["episode"], st["gstep"], st["best"]
         print(f"resumed at episode {ep0} (gstep {gstep}, best {best:.1f})")
     else:
-        fn = heuristic_action if a.warm == "heuristic" else random_action
-        collect(env, buf, a.start, fn, seed0=a.seed * TRAIN_SEED_BASE + WARM_SEED_OFFSET, bonus=a.bonus,
-                wa1_alpha=a.wa1_alpha if a.randomize_wa1 else None)
+        wa = a.wa1_alpha if a.randomize_wa1 else None
+        s0 = a.seed * TRAIN_SEED_BASE + WARM_SEED_OFFSET
+        if a.warm == "mixed":                   # first half heuristic, second half random
+            collect(env, buf, a.start // 2, heuristic_action, seed0=s0, bonus=a.bonus, wa1_alpha=wa)
+            n_heur = buf.size
+            collect(env, buf, a.start, random_action, seed0=s0 + 25_000, bonus=a.bonus, wa1_alpha=wa)
+        else:
+            fn = heuristic_action if a.warm == "heuristic" else random_action
+            collect(env, buf, a.start, fn, seed0=s0, bonus=a.bonus, wa1_alpha=wa)
+            n_heur = buf.size if a.warm == "heuristic" else 0
         buf.save(f"{out}/warm_buffer.npz")
         if a.init_from:                        # keep the source normaliser: the weights expect it
             agent.load(f"{a.init_from}/best.pt"); norm.load(f"{a.init_from}/norm.npz")
@@ -139,6 +154,18 @@ def main():
         else:
             norm.fit(buf.o[:buf.size].reshape(-1, OBS_DIM))
         norm.save(f"{out}/norm.npz")
+        if (a.bc_steps or a.critic_warmup) and a.algo != "sac_ctde":
+            raise SystemExit("--bc-steps / --critic-warmup are implemented for sac_ctde only")
+        if a.bc_steps and n_heur:               # imitate the heuristic part of the buffer
+            for k in range(a.bc_steps):
+                idx = np.random.randint(0, n_heur, a.batch)
+                l = agent.bc_step(torch.as_tensor(norm(buf.o[idx]), device=dev), torch.as_tensor(buf.a[idx], device=dev))
+                if k % 500 == 0 or k == a.bc_steps - 1:
+                    print(f"bc step {k}: mse {l:.4f}", flush=True)
+        for k in range(a.critic_warmup):
+            s = agent.update(buf.sample(a.batch, norm, dev), critic_only=True)
+            if k % 500 == 0 or k == a.critic_warmup - 1:
+                print(f"critic warm-up {k}: loss {s['critic']:.4f} q {s['q']:.2f}", flush=True)
         ep0, gstep, best = 0, 0, -1e9
         open(f"{out}/train_log.csv", "w").write("episode,gstep,train_ret,train_sla,eval_ret,eval_sla\n")
 

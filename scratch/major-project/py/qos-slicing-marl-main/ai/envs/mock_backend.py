@@ -1,6 +1,7 @@
 import numpy as np
 from ai.spec import N_GNB, R
 from ai.envs.shares import normalise, shares
+from ai.envs.traffic_scenarios import TrafficScenario
 
 BASE_LOAD = np.array([0.35, 0.45, 0.15])   # uRLLC, eMBB, mMTC demand vs capacity 1.6
 ATTACK_T_S = 25.0                           # adversarial mMTC start (same as --attackTime=25)
@@ -14,8 +15,9 @@ class MockBackend:
     for the others (zero-sum) whenever budget < 3. With budget = 1 this equals the old
     cap = 1.6 * w behaviour.
     """
-    def __init__(self, adversarial=False, cyclic=False, budget=1.0):
-        self.adversarial, self.cyclic, self.budget = adversarial, cyclic, budget
+    def __init__(self, adversarial=False, cyclic=False, budget=1.0, traffic="default"):
+        self.adversarial, self.cyclic, self.budget, self.traffic = adversarial, cyclic, budget, traffic
+        self.scn = None
         self.rng = np.random.default_rng(0); self.t = 0
 
     def reset(self, seed=None):
@@ -23,6 +25,9 @@ class MockBackend:
         self.t = 0
         self.opt_beam = self.rng.integers(4, 12, size=(N_GNB, R))
         self.skew = self.rng.uniform(0.8, 1.2, size=(N_GNB, 3))
+        # traffic profile (ai/envs/traffic_scenarios.py); its own RNG stream, so the default
+        # profile reproduces the earlier results exactly
+        self.scn = None if self.traffic == "default" else TrafficScenario(self.traffic, seed, N_GNB, self.cyclic)
         a = np.zeros((N_GNB, 3 + 1 + R)); a[:, :3] = 1 / 3; a[:, 3] = 1.0; a[:, 4:] = 0.5
         return self._simulate(a, 0.0), {"t_s": 0.0}
 
@@ -35,6 +40,11 @@ class MockBackend:
         return raw, {"t_s": t_s, "power": raw["p_energy"].copy(), "attack": attack}
 
     def _phase(self, t_s):
+        if self.scn is not None:
+            m = self.scn(t_s).copy()
+            if self.cyclic: t_s = t_s % 50
+            if self.adversarial and t_s >= ATTACK_T_S: m[:, 2] *= 50.0
+            return m
         if self.cyclic: t_s = t_s % 50
         m = np.ones((N_GNB, 3))
         if 15 <= t_s < 30:   m[:, 0] = 2.0; m[:, 1] = 0.4      # uRLLC burst, eMBB reduced

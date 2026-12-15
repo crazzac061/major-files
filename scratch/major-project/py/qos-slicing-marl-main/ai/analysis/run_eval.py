@@ -35,7 +35,7 @@ def make_env(a, tag, predictor=None):
     from ai.envs.slice_env import SliceEnv
     if a.backend == "mock":
         from ai.envs.mock_backend import MockBackend
-        return SliceEnv(MockBackend(adversarial=a.attack, budget=a.budget), predictor=predictor)
+        return SliceEnv(MockBackend(adversarial=a.attack, budget=a.budget, traffic=a.traffic), predictor=predictor)
     from ai.envs.ns3_backend import Ns3Backend
     sim = shlex.split(a.sim_args)
     if a.attack:
@@ -100,6 +100,7 @@ def main():
     p.add_argument("--seeds", type=int, default=10); p.add_argument("--jobs", type=int, default=1)
     p.add_argument("--ck", default="best"); p.add_argument("--max-models", type=int, default=0)
     p.add_argument("--sim-args", default=""); p.add_argument("--budget", type=float, default=1.0, help="mock only (same as training)")
+    p.add_argument("--traffic", default="default", help="mock traffic profile (ai/envs/traffic_scenarios.py)")
     p.add_argument("--attack", action="store_true"); p.add_argument("--attack-time", type=float, default=25.0)
     p.add_argument("--attack-frac", type=float, default=0.5); p.add_argument("--attack-mult", type=float, default=100.0)
     p.add_argument("--out", default="runs/eval")

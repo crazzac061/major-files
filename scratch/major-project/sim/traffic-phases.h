@@ -33,6 +33,8 @@
 #include <cmath>
 #include <iostream>
 #include <set>
+#include <sstream>
+#include <string>
 #include <vector>
 
 namespace slicing
@@ -58,6 +60,32 @@ class TrafficPhaseController
                 {"urllc-burst", 15.0, 0.5, 20.0, 100.0},
                 {"embb-surge", 30.0, 1.0, 100.0, 100.0},
                 {"mmtc-flood", 45.0, 1.0, 50.0, 10.0}};
+    }
+
+    /// Parse "start:urllcIntervalMs:embbMbps:mmtcIntervalMs/..." (phases sorted by start, first at 0).
+    static std::vector<TrafficPhase> ParseSpec(const std::string& spec)
+    {
+        std::vector<TrafficPhase> out;
+        std::stringstream ss(spec);
+        std::string item;
+        while (std::getline(ss, item, '/'))
+        {
+            double v[4];
+            char c1, c2, c3;
+            std::stringstream is(item);
+            if (!(is >> v[0] >> c1 >> v[1] >> c2 >> v[2] >> c3 >> v[3]) || c1 != ':' || c2 != ':' ||
+                c3 != ':' || v[1] <= 0 || v[2] <= 0 || v[3] <= 0 ||
+                (!out.empty() && v[0] <= out.back().startS))
+            {
+                NS_FATAL_ERROR("bad --phaseSpec entry '" << item << "'");
+            }
+            out.push_back({"custom", v[0], v[1], v[2], v[3]});
+        }
+        if (out.empty() || out.front().startS != 0.0)
+        {
+            NS_FATAL_ERROR("--phaseSpec must start with a phase at 0 s");
+        }
+        return out;
     }
 
     /// payload sizes must match the PacketSize given to the UdpClients.

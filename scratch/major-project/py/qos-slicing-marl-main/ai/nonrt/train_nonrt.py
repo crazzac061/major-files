@@ -15,7 +15,9 @@ On ns-3 one decision = 10 s of simulated time (~3.5 min wall), so training there
 train on the mock, evaluate (or briefly fine-tune with --mode train --init) on ns-3.
 """
 import argparse
+import concurrent.futures as cf
 import json
+import multiprocessing as mp
 import os
 import shlex
 import time
@@ -35,6 +37,27 @@ from ai.nonrt.transformer_ppo import NonRTPolicy, window_features, ppo_update, g
 SUB = NONRT_EVERY                                   # Near-RT steps per Non-RT decision (10 s)
 WA1_IDX = slice(K_DIM + KHAT_DIM, K_DIM + KHAT_DIM + 3)
 EQUAL = [1 / 3, 1 / 3, 1 / 3]
+
+# ns-3 traffic for the Non-RT layer: (phaseSpec "start:urllcMs:embbMbps:mmtcMs/...", cycle s).
+#   default  proposal Table 5.3 (50 s cycle); the best intent hardly changes over time.
+#   shift    the stressed slice changes every 20 s (uRLLC 2.5x -> eMBB 2.4x -> mMTC 10x), so the
+#            intent that serves the SLA best should change too: the case a 10 s controller is for.
+TRAFFIC = {"default": ("", 50),
+           "shift": ("0:0.4:50:100/20:1:120:100/40:1:50:10", 60)}
+
+
+def set_traffic(env, a, name):
+    """Point the ns-3 backend at a traffic profile (takes effect at the next reset)."""
+    if a.backend != "ns3":
+        return
+    spec, cyc = TRAFFIC[name]
+    env.backend.sim_args = shlex.split(a.sim_args) + [f"--phaseCycleS={cyc}"] + \
+        ([f"--phaseSpec={spec}"] if spec else [])
+
+
+def ep_traffic(a, i):
+    """Traffic of the i-th episode of a batch: --traffic mix alternates default / shift."""
+    return ["default", "shift"][i % 2] if a.traffic == "mix" else a.traffic
 
 
 def algo_of(d):
@@ -66,9 +89,35 @@ def make_env(a, pr):
         from ai.envs.mock_backend import MockBackend
         return SliceEnv(MockBackend(cyclic=True, budget=a.budget), predictor=pr, steps=steps)
     from ai.envs.ns3_backend import Ns3Backend
-    sim = shlex.split(a.sim_args) + ["--phaseCycleS=50"]
-    return SliceEnv(Ns3Backend(sim_args=sim, out_dir=f"{a.out}/ns3", episode_steps=steps),
-                    predictor=pr, steps=steps)
+    env = SliceEnv(Ns3Backend(sim_args=[], out_dir=f"{a.out}/ns3", episode_steps=steps),
+                   predictor=pr, steps=steps)
+    set_traffic(env, a, ep_traffic(a, 0))
+    return env
+
+
+# ---- parallel ns-3 rollouts (train mode): one simulation per worker process
+_W = {}
+
+
+def _winit(args):
+    a = argparse.Namespace(**args)
+    torch.set_num_threads(1)
+    ag, nm, pr, _ = load_near(a.near, a.ck, a.algo)
+    a.out = f"{a.out}/w{os.getpid()}"
+    _W.update(a=a, ag=ag, nm=nm, env=make_env(a, pr), pol=NonRTPolicy())
+
+
+def _wrun(job):
+    """job = (policy state_dict or None, seed, traffic, kind): kind train | det | fixed."""
+    sd, seed, traffic, kind = job
+    W = _W
+    set_traffic(W["env"], W["a"], traffic)
+    if sd is not None:
+        W["pol"].load_state_dict(sd)
+    kw = dict(fixed=EQUAL) if kind == "fixed" else dict(policy=W["pol"], det=(kind == "det"))
+    e = run_ep(W["env"], W["ag"], W["nm"], seed, W["a"].ndec, sla_w=W["a"].sla_weight, **kw)
+    e["traffic"], e["seed"] = traffic, seed
+    return e
 
 
 def run_ep(env, ag, nm, seed, ndec, policy=None, fixed=None, det=False, sla_w=0.0):
@@ -103,7 +152,8 @@ def run_ep(env, ag, nm, seed, ndec, policy=None, fixed=None, det=False, sla_w=0.
         with torch.no_grad():
             last_v = float(policy(torch.tensor(np.array(hist[-WIN:]))[None])[2][0])
     return dict(mean_c=float(np.mean(sc)), sla=float(np.mean(sf)), slice_c=np.mean(sc, 0),
-                w=np.array(W), X=X, Z=Z, LP=LP, V=V, R=R, last_v=last_v)
+                w=np.array(W), X=X, Z=Z, LP=LP, V=V, R=R, last_v=last_v,
+                dec_sla=[round(x, 4) for x in sf], dec_c=np.array(sc).round(5).tolist())
 
 
 def summary(eps):
@@ -128,6 +178,14 @@ def main():
     p.add_argument("--init", action="store_true", help="train mode: start from --policy")
     p.add_argument("--sla-weight", type=float, default=0.0,
                    help="Non-RT reward per decision = mean compliance + w * fraction of SLA-met steps")
+    p.add_argument("--eval-seeds", default=None,
+                   help="comma list of evaluation seed indices (default 0..eval_eps-1); lets ns-3 runs go in parallel")
+    p.add_argument("--which", choices=["both", "policy", "fixed"], default="both", help="eval mode: what to run")
+    p.add_argument("--cases", default=None, help="sens mode: comma list of case names (default all)")
+    p.add_argument("--traffic", choices=["default", "shift", "mix"], default="default",
+                   help="ns-3 traffic profile (mix: train episodes alternate default / shift)")
+    p.add_argument("--fixed-w", default=None, help="eval mode: comma weights of the fixed reference (default equal)")
+    p.add_argument("--workers", type=int, default=1, help="train mode on ns-3: parallel simulations")
     p.add_argument("--out", default="runs/nonrt")
     a = p.parse_args()
     torch.set_num_threads(2); torch.manual_seed(a.seed); np.random.seed(a.seed)
@@ -135,18 +193,26 @@ def main():
     json.dump(vars(a), open(f"{a.out}/args.json", "w"), indent=1)
     ag, nm, pr, algo = load_near(a.near, a.ck, a.algo)
     env = make_env(a, pr)
-    ev_seeds = [9_200_000 + k for k in range(a.eval_eps)]
+    idx = [int(k) for k in a.eval_seeds.split(",")] if a.eval_seeds else range(a.eval_eps)
+    ev_seeds = [9_200_000 + k for k in idx]
+    tag = f"_s{a.eval_seeds.replace(',', '-')}" if a.eval_seeds else ""
 
     if a.mode == "sens":
         cases = [("equal", EQUAL), ("urllc-heavy", [.6, .2, .2]),
                  ("embb-heavy", [.2, .6, .2]), ("mmtc-heavy", [.2, .2, .6])]
+        if a.cases:
+            cases = [c for c in cases if c[0] in a.cases.split(",")]
         rows = []
         for name, w in cases:
             t0 = time.time()
-            s = summary([run_ep(env, ag, nm, sd, a.ndec, fixed=w) for sd in ev_seeds])
-            rows.append({"case": name, **s})
+            E = [run_ep(env, ag, nm, sd, a.ndec, fixed=w) for sd in ev_seeds]
+            s = summary(E)
+            rows.append({"case": name, "traffic": a.traffic, **s,
+                         "eps": [dict(seed=sd, sla=x["sla"], dec_sla=x["dec_sla"], dec_c=x["dec_c"])
+                                 for sd, x in zip(ev_seeds, E)]})
             print(f"{name:12s} " + "  ".join(f"{k} {v:.3f}" for k, v in s.items()) + f"  ({time.time()-t0:.0f}s)", flush=True)
-        json.dump(rows, open(f"{a.out}/sensitivity.json", "w"), indent=1)
+        ctag = f"_{a.cases.replace(',', '-')}" if a.cases else ""
+        json.dump(rows, open(f"{a.out}/sensitivity{ctag}{tag}.json", "w"), indent=1)
         return
 
     pol = NonRTPolicy()
@@ -154,16 +220,32 @@ def main():
         pol.load_state_dict(torch.load(a.policy))
 
     if a.mode == "eval":
-        P = [run_ep(env, ag, nm, sd, a.ndec, policy=pol, det=True) for sd in ev_seeds]
-        F = [run_ep(env, ag, nm, sd, a.ndec, fixed=EQUAL) for sd in ev_seeds]
         res = {"backend": a.backend, "near": a.near, "algo": algo, "policy": a.policy,
-               "nonrt": summary(P), "fixed_equal": summary(F),
-               "mean_w": np.mean([x["w"].mean(0) for x in P], 0).round(3).tolist()}
-        print(json.dumps(res, indent=1))
-        json.dump(res, open(f"{a.out}/eval_{a.backend}.json", "w"), indent=1)
+               "seeds": list(ev_seeds), "ndec": a.ndec, "traffic": a.traffic}
+        if a.which in ("both", "policy"):
+            P = [run_ep(env, ag, nm, sd, a.ndec, policy=pol, det=True) for sd in ev_seeds]
+            res["nonrt"] = summary(P)
+            res["nonrt_eps"] = [dict(seed=sd, mean_c=x["mean_c"], sla=x["sla"], dec_sla=x["dec_sla"])
+                                for sd, x in zip(ev_seeds, P)]
+            res["mean_w"] = np.mean([x["w"].mean(0) for x in P], 0).round(3).tolist()
+            res["w_trace"] = [x["w"].round(3).tolist() for x in P]
+        if a.which in ("both", "fixed"):
+            fw = [float(x) for x in a.fixed_w.split(",")] if a.fixed_w else EQUAL
+            res["fixed_w"] = fw
+            F = [run_ep(env, ag, nm, sd, a.ndec, fixed=fw) for sd in ev_seeds]
+            res["fixed_equal"] = summary(F)
+            res["fixed_eps"] = [dict(seed=sd, mean_c=x["mean_c"], sla=x["sla"], dec_sla=x["dec_sla"])
+                                for sd, x in zip(ev_seeds, F)]
+        print(json.dumps({k: v for k, v in res.items() if k != "w_trace"}, indent=1))
+        wtag = "" if a.which == "both" else f"_{a.which}"
+        json.dump(res, open(f"{a.out}/eval_{a.backend}{wtag}{tag}.json", "w"), indent=1)
         return
 
     opt = torch.optim.Adam(pol.parameters(), a.lr)
+    if a.backend == "ns3" and a.workers > 1:
+        if hasattr(env.backend, "close"):
+            env.backend.close()
+        return train_parallel(a, pol, opt, ev_seeds)
     log, best = [], -1.0
     for it in range(1, a.iters + 1):
         t0 = time.time(); X, Z, LP, ADV, RET, tc, ts = [], [], [], [], [], [], []
@@ -188,6 +270,76 @@ def main():
         json.dump(log, open(f"{a.out}/log.json", "w"), indent=1)
     if hasattr(env.backend, "close"):
         env.backend.close()
+
+
+
+def train_parallel(a, pol, opt, ev_seeds):
+    """PPO on ns-3 with a.workers simulations at once. Every iteration: a.eps episodes (traffic per
+    ep_traffic). Every eval_every iterations: the deterministic policy on every (eval seed, traffic);
+    the fixed-equal reference on the same episodes is run once at the start."""
+    ctx = mp.get_context("spawn")
+    tr = ["default", "shift"] if a.traffic == "mix" else [a.traffic]
+    ev_jobs = [(sd, t) for t in tr for sd in ev_seeds]
+    state = lambda: {k: v.detach().clone() for k, v in pol.state_dict().items()}
+    logf = f"{a.out}/log.json"
+    log = json.load(open(logf)) if os.path.exists(logf) and os.path.exists(f"{a.out}/policy_last.pt") else []
+    if log:                                                  # resume after a crash / reboot
+        pol.load_state_dict(torch.load(f"{a.out}/policy_last.pt"))
+        if os.path.exists(f"{a.out}/opt_last.pt"):
+            opt.load_state_dict(torch.load(f"{a.out}/opt_last.pt"))
+        print(f"resuming after iteration {log[-1]['it']}", flush=True)
+    best = max([r["eval_score"] for r in log if "eval_score" in r], default=-1.0)
+
+    def ev_summary(E):
+        out = {}
+        for t in tr:
+            x = [e for e in E if e["traffic"] == t]
+            out[t] = dict(mean_c=float(np.mean([e["mean_c"] for e in x])),
+                          sla=float(np.mean([e["sla"] for e in x])))
+        return out
+
+    with cf.ProcessPoolExecutor(a.workers, mp_context=ctx, initializer=_winit,
+                                initargs=(vars(a),)) as ex:
+        ref_f = f"{a.out}/fixed_ref.json"
+        if os.path.exists(ref_f):
+            ref = json.load(open(ref_f))
+        else:
+            F = list(ex.map(_wrun, [(None, sd, t, "fixed") for sd, t in ev_jobs]))
+            ref = ev_summary(F)
+            json.dump(ref, open(ref_f, "w"), indent=1)
+        print("fixed-equal reference", ref, flush=True)
+        if not log:                                          # the starting policy, iteration 0
+            E = ev_summary(list(ex.map(_wrun, [(state(), sd, t, "det") for sd, t in ev_jobs])))
+            sc = float(np.mean([E[t]["mean_c"] + a.sla_weight * E[t]["sla"] for t in tr]))
+            log.append(dict(it=0, eval=E, eval_score=sc)); best = sc
+            torch.save(pol.state_dict(), f"{a.out}/policy.pt")
+            print(log[-1], flush=True)
+        for it in range(log[-1]["it"] + 1, a.iters + 1):
+            t0 = time.time(); sd = state()
+            jobs = [(sd, 1_000_000 + it * 100 + i, ep_traffic(a, i), "train") for i in range(a.eps)]
+            EP = list(ex.map(_wrun, jobs))
+            X, Z, LP, ADV, RET = [], [], [], [], []
+            for e in EP:
+                adv, ret = gae(e["R"], e["V"], e["last_v"])
+                X += e["X"]; Z += e["Z"]; LP += e["LP"]; ADV += list(adv); RET += list(ret)
+            ppo_update(pol, opt, (torch.stack(X), torch.stack(Z), torch.stack(LP),
+                                  torch.tensor(np.array(ADV), dtype=torch.float32),
+                                  torch.tensor(np.array(RET), dtype=torch.float32)))
+            row = dict(it=it, train={t: dict(sla=float(np.mean([e["sla"] for e in EP if e["traffic"] == t])),
+                                              mean_c=float(np.mean([e["mean_c"] for e in EP if e["traffic"] == t])))
+                                      for t in tr},
+                       mean_w=np.mean([e["w"].mean(0) for e in EP], 0).round(3).tolist())
+            if it % a.eval_every == 0 or it == a.iters:
+                E = ev_summary(list(ex.map(_wrun, [(state(), sd_, t, "det") for sd_, t in ev_jobs])))
+                sc = float(np.mean([E[t]["mean_c"] + a.sla_weight * E[t]["sla"] for t in tr]))
+                row.update(eval=E, eval_score=sc)
+                if sc > best:
+                    best = sc; torch.save(pol.state_dict(), f"{a.out}/policy.pt")
+            torch.save(pol.state_dict(), f"{a.out}/policy_last.pt")
+            torch.save(opt.state_dict(), f"{a.out}/opt_last.pt")
+            row["sec"] = round(time.time() - t0)
+            log.append(row); print(row, flush=True)
+            json.dump(log, open(logf, "w"), indent=1)
 
 
 if __name__ == "__main__":

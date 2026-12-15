@@ -222,6 +222,14 @@ class SliceKpiCollector
         m_sla = t;
     }
 
+    /// Bytes added to every Tx-trace packet. UdpClient fires "Tx" BEFORE it adds the 12-byte
+    /// SeqTsHeader, while UdpServer's "Rx" sees the full packet, so without this the offered
+    /// load is under-counted (rx/tx = 64/52 = 1.23 for mMTC). 0 keeps the old behaviour.
+    void SetTxHeaderBytes(uint32_t b)
+    {
+        m_txHdrBytes = b;
+    }
+
     // ---------------- event inputs ----------------
 
     /// Feed from the gNB PHY slot-statistics trace. used/avail in any consistent unit (REG).
@@ -315,7 +323,7 @@ class SliceKpiCollector
     // ---- trace trampolines (MakeBoundCallback needs plain function pointers) ----
     static void TxTramp(SliceKpiCollector* self, uint32_t f, Ptr<const Packet> p)
     {
-        self->OnTx(f, p->GetSize());
+        self->OnTx(f, p->GetSize() + self->m_txHdrBytes);
     }
 
     static void RxTramp(SliceKpiCollector* self, uint32_t f, Ptr<const Packet> p)
@@ -610,6 +618,7 @@ class SliceKpiCollector
     std::vector<std::array<double, NUM_SLICES>> m_appliedShare;
     std::vector<double> m_appliedP;
     SlaTargets m_sla;
+    uint32_t m_txHdrBytes{0};
     std::array<uint64_t, NUM_SLICES> m_totTx{{0, 0, 0}};
     std::array<uint64_t, NUM_SLICES> m_totRx{{0, 0, 0}};
     std::function<int(uint32_t)> m_servingFn;

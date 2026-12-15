@@ -62,7 +62,16 @@ class SACCTDE:
         o = torch.as_tensor(obs_norm, dtype=torch.float32, device=self.dev).unsqueeze(0)
         return self._all(o, det)[0][0].cpu().numpy()          # (3, ACT_DIM) in [-1,1]
 
-    def update(self, batch):
+    def bc_step(self, o, a):
+        """Behaviour cloning: pull every actor's deterministic action towards the buffer action
+        (heuristic warm-start data, in [-1,1]). Returns the MSE."""
+        a_det = self._all(o, det=True)[0]
+        loss = ((a_det - a.clamp(-0.999, 0.999)) ** 2).mean()
+        self.opt_a.zero_grad(); loss.backward()
+        nn.utils.clip_grad_norm_(self.actors.parameters(), 10); self.opt_a.step()
+        return loss.item()
+
+    def update(self, batch, critic_only=False):
         o, a, r, o2 = batch
         alpha = self.log_alpha.exp().detach()
         with torch.no_grad():
@@ -73,6 +82,11 @@ class SACCTDE:
         c_loss = ((q1 - y) ** 2).mean() + ((q2 - y) ** 2).mean()
         self.opt_c.zero_grad(); c_loss.backward()
         nn.utils.clip_grad_norm_(self.critic.parameters(), 10); self.opt_c.step()
+        if critic_only:                              # critic warm-up after behaviour cloning
+            with torch.no_grad():
+                for p, pt in zip(self.critic.parameters(), self.critic_t.parameters()):
+                    pt.mul_(1 - self.tau).add_(self.tau * p)
+            return dict(critic=c_loss.item(), q=q1.mean().item())
 
         a_new, lp = self._all(o)
         a_loss = 0.0
