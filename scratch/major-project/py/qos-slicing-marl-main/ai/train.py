@@ -26,6 +26,7 @@ from ai.rl.lstm_pred import TrafficPredictor
 from ai.rl.agents import ALGOS, make_agent
 from ai.baselines import heuristic_action, random_action
 from ai.evaluate import run_episode, sac_policy
+from ai.rl.residual import Residual, ResidualPolicy
 from ai.reward import sla_met
 
 REWARD_SCALE = 1.0
@@ -40,20 +41,40 @@ def make_backend(a, tag):
                       sim_bin=a.sim_bin, timeout_s=a.ns3_timeout, keep_logs=True)
 
 
-def collect(env, buf, n, fn, seed0, bonus=0.0, wa1_alpha=None):
+def set_traffic(env, a, ep):
+    """Mock traffic of training episode ep: --mix-default share of the fixed 4-phase pattern, the
+    rest --traffic at the curriculum strength (ramps from --curr-start to 1 over --curriculum episodes)."""
+    b = env.backend
+    if a.backend != "mock" or not hasattr(b, "strength"):
+        return
+    b.traffic = "default" if np.random.rand() < a.mix_default else a.traffic
+    b.strength = 1.0 if a.curriculum <= 0 else min(1.0, a.curr_start + (1 - a.curr_start) * ep / a.curriculum)
+
+
+def collect(env, buf, n, fn, seed0, bonus=0.0, wa1_alpha=None, res=None, a=None):
     """Warm-start buffer. With wa1_alpha the intent is re-drawn every NONRT_EVERY steps, as in training,
-    so the normaliser and the critic see varied w_A1 from the start."""
+    so the normaliser and the critic see varied w_A1 from the start. With res (residual control) the
+    executed action is the heuristic plus a small random correction, and the buffer stores the correction."""
     ep = 0
     while buf.size < n:
         if hasattr(fn, "reset"):
             fn.reset()
+        if a is not None:
+            set_traffic(env, a, 0)
         obs, _ = env.reset(seed=seed0 + ep); ep += 1
+        if res is not None:
+            res.reset()
         env.set_w_a1(np.ones(3) / 3)
         for t in range(EPISODE_STEPS):
             if wa1_alpha and t % NONRT_EVERY == 0:
                 env.set_w_a1(np.random.dirichlet([wa1_alpha] * 3))
-            a01 = fn(obs); obs2, r, _, tr, inf = env.step(a01)
-            buf.add(obs, a01 * 2 - 1, r.sum() * REWARD_SCALE + bonus * float(sla_met(inf["c"])), obs2)
+            if res is not None:
+                act = np.clip(np.random.normal(0, 0.15, (3, len(res.beta))), -1, 1).astype(np.float32)
+                a01 = res(obs, act)
+            else:
+                a01 = fn(obs); act = a01 * 2 - 1
+            obs2, r, _, tr, inf = env.step(a01)
+            buf.add(obs, act, r.sum() * REWARD_SCALE + bonus * float(sla_met(inf["c"])), obs2)
             obs = obs2
             if buf.size >= n or tr:
                 break
@@ -97,10 +118,23 @@ def main():
     p.add_argument("--wa1-alpha", type=float, default=4.0,
                    help="Dirichlet concentration of the random intents (1 = uniform over the simplex)")
     p.add_argument("--kappa", type=float, default=0.0, help="intent-weighted shortfall penalty (ai/reward.py)")
+    p.add_argument("--power-gate", type=float, default=None,
+                   help="energy penalty only while every slice of the gNB has c >= this (ai/reward.py)")
+    p.add_argument("--residual", action="store_true",
+                   help="sac_ctde: learn a correction to the heuristic's action (ai/rl/residual.py)")
+    p.add_argument("--mix-default", type=float, default=0.0,
+                   help="mock: share of training episodes on the fixed 4-phase pattern, the rest on --traffic")
+    p.add_argument("--curriculum", type=int, default=0,
+                   help="mock: episodes over which the 'random' traffic strength ramps up to 1 (0 = off)")
+    p.add_argument("--curr-start", type=float, default=0.2, help="initial randomisation strength")
+    p.add_argument("--select", choices=["ret", "sla"], default="ret",
+                   help="best.pt by evaluation return or by strict SLA-met rate")
     p.add_argument("--backend", choices=["mock", "ns3"], default="mock")
     p.add_argument("--traffic", default="default",
                    help="mock traffic profile (ai/envs/traffic_scenarios.py): default | random (domain randomisation)")
-    p.add_argument("--eval-traffic", default=None, help="profile of the checkpoint-selection episodes (default: --traffic)")
+    p.add_argument("--eval-traffic", default=None,
+                   help="profile of the checkpoint-selection episodes (default: --traffic); "
+                        "'mix' alternates default and random")
     p.add_argument("--sim-args", default="", help='extra slicing-sim options, e.g. "--embbScale=0.6"')
     p.add_argument("--sim-bin", default=None, help="slicing-sim program (default: build/ ...)")
     p.add_argument("--ns3-timeout", type=float, default=900, help="s without a message from ns-3")
@@ -123,8 +157,16 @@ def main():
     dev = "cuda" if torch.cuda.is_available() else "cpu"
 
     pred = TrafficPredictor()
-    env = SliceEnv(make_backend(a, "train"), predictor=pred, kappa=a.kappa)
-    env_ev = SliceEnv(make_backend(a, "eval"), predictor=pred, kappa=a.kappa)
+    if a.residual and a.algo != "sac_ctde":
+        raise SystemExit("--residual is implemented for sac_ctde only")
+    if a.residual and (a.init_from or a.bc_steps):
+        raise SystemExit("--residual starts at the heuristic already: no --init-from / --bc-steps")
+    ev_mix = a.eval_traffic == "mix"
+    if ev_mix:
+        a.eval_traffic = "default"
+    env = SliceEnv(make_backend(a, "train"), predictor=pred, kappa=a.kappa, power_gate=a.power_gate)
+    env_ev = SliceEnv(make_backend(a, "eval"), predictor=pred, kappa=a.kappa, power_gate=a.power_gate)
+    res = Residual() if a.residual else None
     buf, norm = Replay(), RunningNorm(OBS_DIM)
     agent = make_agent(a.algo, lr=a.lr, gamma=a.gamma, device=dev, bonus=a.bonus)
 
@@ -140,9 +182,12 @@ def main():
             collect(env, buf, a.start // 2, heuristic_action, seed0=s0, bonus=a.bonus, wa1_alpha=wa)
             n_heur = buf.size
             collect(env, buf, a.start, random_action, seed0=s0 + 25_000, bonus=a.bonus, wa1_alpha=wa)
+        elif res is not None:
+            collect(env, buf, a.start, None, seed0=s0, bonus=a.bonus, wa1_alpha=wa, res=res, a=a)
+            n_heur = 0
         else:
             fn = heuristic_action if a.warm == "heuristic" else random_action
-            collect(env, buf, a.start, fn, seed0=s0, bonus=a.bonus, wa1_alpha=wa)
+            collect(env, buf, a.start, fn, seed0=s0, bonus=a.bonus, wa1_alpha=wa, a=a)
             n_heur = buf.size if a.warm == "heuristic" else 0
         buf.save(f"{out}/warm_buffer.npz")
         if a.init_from:                        # keep the source normaliser: the weights expect it
@@ -172,13 +217,16 @@ def main():
     log = open(f"{out}/train_log.csv", "a")
     try:
         for ep in range(ep0, a.episodes):
+            set_traffic(env, a, ep)
             obs, _ = env.reset(seed=a.seed * TRAIN_SEED_BASE + ep)       # training seeds
+            if res is not None:
+                res.reset()
             env.set_w_a1(np.ones(3) / 3); seq, ret, sla = [], 0.0, []
             for t in range(EPISODE_STEPS):
                 if a.randomize_wa1 and t % NONRT_EVERY == 0:
                     env.set_w_a1(np.random.dirichlet([a.wa1_alpha] * 3))
                 act = agent.act(norm(obs))
-                obs2, r, _, trunc, info = env.step((act + 1) / 2)
+                obs2, r, _, trunc, info = env.step(res(obs, act) if res is not None else (act + 1) / 2)
                 buf.add(obs, act, r.sum() * REWARD_SCALE + a.bonus * float(sla_met(info["c"])), obs2)
                 seq.append(env.last_k6.copy()); sla.append(sla_met(info["c"]))
                 obs, ret, gstep = obs2, ret + r.sum(), gstep + 1
@@ -199,8 +247,12 @@ def main():
 
             ev_ret = ev_sla = float("nan")
             if (ep + 1) % a.eval_every == 0 or ep + 1 == a.episodes:     # held-out evaluation seeds
-                ev = [run_episode(env_ev, sac_policy(agent, norm), EVAL_SEED_BASE + k)
-                      for k in range(a.eval_eps)]
+                ev = []
+                for k in range(a.eval_eps):
+                    if ev_mix:                                    # alternate fixed pattern / random
+                        env_ev.backend.traffic = "default" if k % 2 == 0 else "random"
+                    pol = ResidualPolicy(agent, norm) if res is not None else sac_policy(agent, norm)
+                    ev.append(run_episode(env_ev, pol, EVAL_SEED_BASE + k))
                 m = {k: float(np.mean([e[k] for e in ev])) for k in ev[0]}
                 for k, v in m.items():
                     tb.add_scalar(f"eval/{k}", v, ep)
@@ -208,8 +260,9 @@ def main():
                 print(f"[{a.algo} s{a.seed}] ep {ep+1:3d} train_ret {ret:8.1f} "
                       f"eval_ret {ev_ret:8.1f} sla {ev_sla:.3f}", flush=True)
                 agent.save(f"{out}/last.pt"); torch.save(pred.net.state_dict(), f"{out}/lstm_last.pt")
-                if ev_ret > best:
-                    best = ev_ret; agent.save(f"{out}/best.pt")
+                score = ev_sla if a.select == "sla" else ev_ret
+                if score > best:
+                    best = score; agent.save(f"{out}/best.pt")
                     torch.save(pred.net.state_dict(), f"{out}/lstm_best.pt")
             # checkpoint at every evaluation; on ns-3 after every episode too (one episode ~ 1 h of work)
             if a.backend == "ns3" or not np.isnan(ev_ret):

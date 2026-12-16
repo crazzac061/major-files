@@ -65,7 +65,14 @@ def job(a, ctrl, model_dir, seed):
         env, pol = make_env(a, tag), CONTROLLERS[ctrl]
     else:
         ag, nm, pr = load_learned(model_dir, ctrl, a.ck)
-        env, pol = make_env(a, tag, predictor=pr), sac_policy(ag, nm)
+        args_f = Path(model_dir, "args.json")
+        residual = args_f.exists() and json.load(open(args_f)).get("residual", False)
+        if residual:                                   # correction on top of the heuristic
+            from ai.rl.residual import ResidualPolicy
+            pol = ResidualPolicy(ag, nm)
+        else:
+            pol = sac_policy(ag, nm)
+        env = make_env(a, tag, predictor=pr)
     try:
         m, tr = run_episode(env, pol, seed, trace=True)
     finally:

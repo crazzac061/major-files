@@ -15,8 +15,9 @@ class MockBackend:
     for the others (zero-sum) whenever budget < 3. With budget = 1 this equals the old
     cap = 1.6 * w behaviour.
     """
-    def __init__(self, adversarial=False, cyclic=False, budget=1.0, traffic="default"):
+    def __init__(self, adversarial=False, cyclic=False, budget=1.0, traffic="default", strength=1.0):
         self.adversarial, self.cyclic, self.budget, self.traffic = adversarial, cyclic, budget, traffic
+        self.strength = strength          # randomisation strength of the 'random' profile (curriculum)
         self.scn = None
         self.rng = np.random.default_rng(0); self.t = 0
 
@@ -27,7 +28,8 @@ class MockBackend:
         self.skew = self.rng.uniform(0.8, 1.2, size=(N_GNB, 3))
         # traffic profile (ai/envs/traffic_scenarios.py); its own RNG stream, so the default
         # profile reproduces the earlier results exactly
-        self.scn = None if self.traffic == "default" else TrafficScenario(self.traffic, seed, N_GNB, self.cyclic)
+        self.scn = None if self.traffic == "default" else TrafficScenario(self.traffic, seed, N_GNB, self.cyclic,
+                                                                            self.strength)
         a = np.zeros((N_GNB, 3 + 1 + R)); a[:, :3] = 1 / 3; a[:, 3] = 1.0; a[:, 4:] = 0.5
         return self._simulate(a, 0.0), {"t_s": 0.0}
 
